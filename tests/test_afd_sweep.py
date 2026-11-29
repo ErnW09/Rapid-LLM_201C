@@ -97,6 +97,13 @@ def test_parse_run_output():
     assert p["afd"][255]["step_ms"] == "152.8333"
 
 
+def test_regenerated_results_do_not_mark_the_code_dirty():
+    import subprocess
+    out = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no", "--", ".", ":(exclude)results"],
+                         cwd=sw.ROOT, capture_output=True, text=True)
+    assert out.returncode == 0  # the pathspec the stamp uses is valid
+
+
 def test_csv_rows_carry_provenance(tmp_path):
     path = sw.write_csv([{**sw.Setup().record(), "x": 1.0}], tmp_path / "t.csv")
     header = path.read_text().splitlines()[0].split(",")
