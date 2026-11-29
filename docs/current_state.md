@@ -1,6 +1,7 @@
 # Project 1 (AFD): current state
 
-As of 2026-11-28, branch `proj_imp`. The plan for results and case studies is in
+As of 2026-11-28, branch `straight_shot` (from `proj_imp` at `0a03647`). Decisions 3–13 were
+settled on 2026-11-28; see proposed_studies.md ("Decisions to confirm"). The plan for results and case studies is in
 [proposed_studies.md](proposed_studies.md). The plan for FFN-side parallelism and m attention :
 n FFN GPUs (pyramid included) is in [proposed_ffn_parallelism.md](proposed_ffn_parallelism.md).
 
@@ -21,8 +22,7 @@ prompt 2048, output 128 and 256, link 100 GB/s with 5 µs latency.
 | `183b404` | chenr4731 | AFD decode timing switch (details below). Its commit message says "prefill and decode sides", but the split is between the **attention** and **FFN** sides of decode. Prefill is unchanged. |
 | `f3149f2` | ErnW09 | One-way `tc` in overlap; exact `no_overlap` (see Decisions). |
 | `c69f61d` | ErnW09 | MoE realism switches, off by default ([moe_realism_switches.md](moe_realism_switches.md)). |
-| *(uncommitted)* | ErnW09 | Per-side decode memory and largest batch (details below), AFD tests (`tests/test_afd_split.py`), `.python-version` pinned to 3.12. |
-| *(uncommitted)* | ErnW09 | P4: AFD breakdown line (details below), its tests, and the FFN parallelism proposal. |
+| `0a03647` | ErnW09 | Per-side decode memory and largest batch, AFD tests (`tests/test_afd_split.py`), `.python-version` pinned to 3.12, P4 breakdown line and its tests, FFN parallelism proposal. |
 
 ### AFD timing switch (`183b404`)
 
@@ -76,7 +76,7 @@ Peak memory on one GPU (baseline): prefill 81.42 GiB (**1.42 GiB over the 80 GiB
 63.63 GiB. `both`, `no_overlap` and `overlap` report this single-GPU memory. `attention` and `ffn`
 report their own side's decode peak (next section).
 
-### Per-side memory and largest batch (2026-11-27, uncommitted)
+### Per-side memory and largest batch (2026-11-27, `0a03647`)
 
 Implements [proposed_memory.md](proposed_memory.md) as designed.
 
@@ -113,7 +113,7 @@ running B_max (fits) and B_max + 1 (doesn't) with full-precision peaks:
   the context. Memory never limits it. Its limit is time (see C4 in proposed_studies.md).
 - These were run by hand (scratch YAMLs). `afd_sweep.py` (P5) should reproduce them.
 
-### AFD breakdown line (P4, 2026-11-28, uncommitted)
+### AFD breakdown line (P4, 2026-11-28, `0a03647`)
 
 **Code:**
 
@@ -205,6 +205,13 @@ the FFN time. C1's hand estimate of about 48 ms at B = 365 was low.
 - **Per-token time.** Time per token is the time of one decode step, during which every sequence
   in the batch produces one token. Decide how the report will state it (per-step latency,
   aggregate tok/s, or both).
+- **Decode attention is priced as many small GEMMs (limitation, decided 2026-11-28: no change).**
+  Attention is B × kv_heads batched GEMMs (8 query heads × 128 × context), each priced alone and
+  multiplied, not a fused decode kernel. Per layer it costs 2.0× the K/V read at B = 32 (2K
+  context), 1.6× at B = 365, and 1.2× at B = 25 with 32K context. Every design pays it, but the
+  ones limited by attention (AFD at B_max, m : 1) pay the most.
+- **Expert GEMM step at 128 tokens per expert (limitation, no change).** See
+  proposed_ffn_parallelism.md. It only affects 2,048 or more tokens pooled into one FFN group.
 - **Use `transformer_time_f`, not the op table.** The op table lists softmax twice (`attention`
   already includes `attention_scale_softmax`), so sum the pieces of `transformer_time_f`.
 
@@ -220,8 +227,10 @@ the FFN time. C1's hand estimate of about 48 ms at B = 365 was low.
   each output length.
   - The committed YAML still has `global_batch_size: 8`, so either set it to 32 or keep eval
     configs or a sweep script in the repo so the numbers can be reproduced.
-- [ ] **Decide how to handle prefill going over memory at B = 32.** The baseline prefill peak is
-  81.42 GiB. Options: report it as is with the warning, or discuss it as a limitation.
+- [x] **Decide how to handle prefill going over memory at B = 32.** The baseline prefill peak is
+  81.42 GiB. **Decided (2026-11-28):** report it as is, with a footnote saying 18.55 GiB of it
+  is logits for every prompt token (about 63 GiB with last-token logits, hand estimate). P7 is
+  deferred.
 
 ### Going further (PROJECTS.md asks for our own case studies)
 

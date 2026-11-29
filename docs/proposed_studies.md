@@ -331,15 +331,68 @@ Suggested order:
    only finding is that the FFN is launch-bound, and validation (V2) will fail on the baseline.
    **Decided: yes, both, off by default. Implemented (P6).**
 2. **Overlap formula.** Use the slides' one-way `tc` (P1)? **Decided: yes. Implemented in `f3149f2`.**
-3. **Comparison basis.** Same GPU count, each system at its largest batch that fits, tok/s per GPU?
-   *Proposed: yes.*
-4. **Prefill logits (P7).** Add a last-token-only switch for case studies, and keep the stock
-   behaviour (and the 81.42 GiB footnote) for R? *Proposed: yes.*
-5. **Scope.** Is C7 in or out? Is C8 in or out?
-6. **What-if hardware files (C6).** Is it fine to add new hardware YAMLs for what-ifs, as long as
-   the shared configs are never edited? *Proposed: yes, in a separate folder.*
-7. **Results in git.** Commit the CSVs under `results/` and a plotting script, so the report's
-   figures can be rebuilt? (`output/` is gitignored.)
+3. **Comparison basis.** **Decided (2026-11-28): three layers.**
+   - R reports the required same-batch point (B = 32) as-is.
+   - The headline is a frontier: tok/s per GPU against ms per token, from B = 1 up to each system's
+     B_max, with the B_max point marked. Always normalize per GPU.
+   - The frontier includes **2-GPU baselines**:
+     - 2 independent GPUs;
+     - TP2: the shared `a100_80GB.yaml`, unchanged;
+     - PP2: `pp = 2`, set in memory;
+     - DP attention + EP2: composed from P4 terms. The simulator's `moe_dp` copies attention and
+       the KV cache onto both GPUs, which is not the real design.
+     - the AFD pair, without overlap and with the overlap bound.
+   - Stock and realism are both reported; conclusions come from realism.
+   - Why the baselines matter: TP2 and PP2 hold about 488 sequences (KV split over both GPUs), more
+     than the AFD pair's 365. So AFD's case against them can't rest on batch size alone.
+   - TP and EP use the shared config's `dim0` link (50 GiB/s, 5 µs). One AFD run on the same link
+     checks fairness.
+4. **Prefill logits (P7).** **Decided (2026-11-28): deferred, not built.**
+   - R stays stock.
+   - The 81.42 GiB footnote says that 18.55 GiB of it is logits for every prompt token, and that with
+     last-token logits the peak would be about 63 GiB (hand estimate).
+   - Long prefills are compute-bound even at batch 1, so C7 doesn't depend on P7 much.
+   - P7 stays in the table above as a possible later step.
+5. **Scope.** **Decided (2026-11-28): C7 in, C8 in.**
+   - C7 has four setups: 8 single GPUs, 4 × TP2, 2 prefill + 6 decode, and 2 prefill + 3 attention +
+     3 FFN. It adds a search over every split of the 8 GPUs, using the m:n composition.
+   - C8 is in: dense Llama-3.1-8B (needs the dense memory split). The 16-expert variant goes into
+     V2.
+6. **What-if hardware files (C6).** **Decided (2026-11-28): yes**, in
+   `configs/hardware-config/afd_whatif/`.
+   - Each file is a copy of a shared config, with a header naming its source and what changed. A test
+     checks that each file differs from its source only in the declared fields.
+   - There are two what-ifs: an attention GPU with 2× HBM capacity, and an FFN GPU with 3× HBM
+     bandwidth.
+   - Parallelism variants (`tp`, `pp`, `moe_dp`) get no files: they are set in memory.
+   - PROJECTS.md line 11 invites changing the hardware in case studies, so the instructor question is
+     settled.
+7. **Results in git.** **Decided (2026-11-28): CSVs and scripts are committed. Figures are not.**
+   - Figures are generated on demand into `results/figures/`, which is gitignored.
+   - Each CSV row records the git commit and every input.
+   - Plotting uses matplotlib from a uv `plots` dependency group, so the core environment is
+     unchanged.
+8. **Reproducing R from the committed model YAML** (`global_batch_size` is still 8). **Deferred
+   until the results are final.** `afd_sweep.py` reproduces R with in-memory overrides either way.
+9. **Transfer model (from proposed_ffn_parallelism.md).** **Decided (2026-11-28), all five:**
+   1. AFD uses the fan-out transfer, with the in-pool all-to-all kept as a two-hop comparison.
+   2. The router runs on the attention GPU when n > 1, and on the FFN GPU at n = 1.
+   3. Report the average, plus a Monte Carlo straggler bound.
+   4. The composition lives in a script.
+   5. **Every design follows the same communication rules:**
+      - TP2's MoE dispatch is 0, and its combine is one all-reduce of B·H. As-is, the simulator
+        charges 15.0 ms per step at B = 488 for moving tokens that are already on both GPUs.
+      - DP attention + EP uses the fan-out rules.
+      - PP2 is unchanged.
+      - Every design also gets a "simulator as-is" variant.
+10. **GEMM step at 128 tokens per expert.** **Decided: documented as a limitation, no changes.**
+    See proposed_ffn_parallelism.md.
+11. **Decode attention costs 1.2–2.0× its KV read** (priced as B × kv_heads small GEMMs, not a fused
+    decode kernel). **Decided: documented as a limitation, no changes.** See current_state.md.
+12. **`moe_active_experts` under EP (F3).** **Decided: implement it**, off by default and timing
+    only.
+13. **Report.** **Decided:** no full report. Write a brief `docs/summary.md` covering the goal, how
+    it was built, and the headline results.
 
 ## Files this plan adds or touches
 

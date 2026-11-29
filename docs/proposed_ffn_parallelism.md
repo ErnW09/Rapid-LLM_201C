@@ -1,6 +1,6 @@
 # Proposal: FFN-group parallelism and m:n AFD (Project 1, case study)
 
-**Status:** proposal (2026-11-28, branch `proj_imp`). Only F1 (= P4, the breakdown line) is
+**Status:** decided 2026-11-28; being built on branch `straight_shot`. Only F1 (= P4, the breakdown line) is
 built. Numbers marked *probe* are P4 terms read in-process. The probe:
 
 - sets `moe_dp` on the parsed hardware config, in memory, with `tp = 1`;
@@ -301,7 +301,7 @@ show one value per bound.
   - Without overlap: 1.5×, at 6% more latency (103 vs 97 ms).
   - Unlike the pyramid, this gain survives without overlap.
 - **Past that, one FFN GPU becomes the limit** (the step at 128 tokens per expert is the
-  open question below).
+  limitation below).
   - A second FFN GPU (8 : 2) under fan-out restores about the 4 : 1 throughput with overlap
     (4,641 vs 4,742). Without overlap it falls short (2,514 vs 2,827).
   - Under the in-pool all-to-all, 8 : 2 roughly halves throughput instead. This is the clearest case
@@ -318,7 +318,7 @@ show one value per bound.
 - The two-hop alternative sends k / d(n) ≈ 1.5× the bytes, crosses two links and pays α n − 1
   times on the second.
 
-### Open question: a step in the expert GEMM cost at 128 tokens per expert
+### Limitation: a step in the expert GEMM cost at 128 tokens per expert
 
 The expert time on one FFN GPU (single launch) jumps from 31.1 ms per step at 127 tokens per expert
 to 73.9 ms at 128. That is pooled batch 2,032 vs 2,048, and it is why 6 : 1 and 8 : 1 fall off in
@@ -342,11 +342,24 @@ A roofline doesn't predict this. At 128 tokens per expert:
   experts' ffn1, they go from 831 to 872 MB.
 - **The time then stays flat up to 256 tokens.**
 
-So the jump is in the GEMM model's compute term, not its memory traffic. It is probably a tile or
-wave-count switch in the tile search (`tile.py`). The next check is to print the chosen tile and the
-wave count at 127 vs 128.
+So the jump is in the GEMM model's compute term, not its memory traffic.
 
-Check it before reporting any point past 2,048 pooled tokens: it decides where m : 1 stops scaling.
+**Diagnosis (2026-11-28).** The L2 tile is the whole GEMM on both sides of the step, and the
+wave-utilization factor is 1. What changes is the per-SM tile the search picks: (63, 256, 192) at
+127 tokens, and (128, 64, 384) from 128 on. ffn1 time against its roofline:
+
+| Tokens per expert | 64 | 127 | 128 | 192 | 256 | 512 | 4,096 |
+|---|---|---|---|---|---|---|---|
+| Simulator / roofline | 1.00 | 0.93 | 2.41 | 2.12 | 1.60 | 1.25 | 1.23 |
+
+The band from 128 to about 400 tokens per expert is priced 1.6 to 2.4× above the roofline. Above
+it, the model settles at a steady 1.23×. Prefill sits in that steady regime.
+
+**Decision (2026-11-28): documented as a limitation, no changes.** `tile.py` is not patched, and
+no smoothed variant is computed.
+- Every point with 2,048 or more tokens pooled into one FFN group, whatever n is, is reported as-is
+  and flagged.
+- R, C1, C2 and C3 never get there: B ≤ 488 means at most 31 tokens per expert.
 
 ## Implementation steps
 
@@ -373,18 +386,23 @@ Check it before reporting any point past 2,048 pooled tokens: it decides where m
 6. **tF_core doesn't depend on the pool link.** Changing the `ep` link bandwidth changes dispatch
    and combine only.
 
-## Decisions to confirm
+## Decisions (all decided 2026-11-28)
 
-1. **Transfer model.** Fan-out as the main model and two hops as a pessimistic comparison?
-   *Proposed: yes.*
-2. **Router on the attention GPU** for fan-out timing when n > 1, on the FFN GPU at n = 1, with
-   memory unchanged? *Proposed: yes.*
-3. **Stragglers.** Report the mean and the Monte Carlo bound? *Proposed: yes.*
-4. **Composition in a script**, not a new simulator mode? *Proposed: yes.* It matches C3 to C7,
-   and the simulator only has to expose its terms (P4).
-5. **Scope.** This is a case study beyond the required evaluation. `COURSE_README.md` says no
-   multi-GPU code is needed.
-   - No hardware file is created or edited: `moe_dp` is set on the parsed config in memory, as
-     `estimate_inference_memory` already does.
-   - So the question for the instructor is only whether a multi-GPU case study is welcome
-     (Decision 6 in proposed_studies.md).
+1. **Transfer model:** fan-out is the main model, and two hops is the pessimistic comparison.
+   **Yes.**
+2. **Router:** on the attention GPU when n > 1, on the FFN GPU at n = 1. Memory is unchanged.
+   **Yes.**
+3. **Stragglers:** report the mean, plus the Monte Carlo bound. **Yes.**
+4. **Composition in a script** (`afd_compose.py`), not a new simulator mode. **Yes.**
+5. **The same communication rules for every design**, including the 2-GPU baselines from decision 3
+   in proposed_studies.md. **Yes.**
+   - TP2's MoE dispatch is 0, because the tokens are already on both GPUs after the attention
+     all-reduce. Its combine is one all-reduce of B·H·s.
+   - DP attention + EP uses the fan-out rules.
+   - PP2 is unchanged.
+   - Every design also gets a "simulator as-is" variant.
+6. **Scope:** a case study beyond the required evaluation. PROJECTS.md invites changing the hardware
+   in case studies, and multi-GPU is explicitly allowed for AFD. `moe_dp`, `tp` and `pp` are set in
+   memory, so no hardware file is touched.
+7. **F3 (`moe_active_experts` under EP):** implement it, off by default and timing only.
+8. **The GEMM step at 128 tokens per expert:** documented as a limitation, no changes (see above).
