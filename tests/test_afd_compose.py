@@ -82,6 +82,24 @@ def test_straggler():
     assert ac.straggler(8, 8) == s8  # seeded
 
 
+def test_one_micro_batch_is_no_overlap():
+    for base in (STOCK, REAL):
+        a = ac.afd_microbatched(base, 1, 64, 1)
+        b = ac.afd(base, 1, 1, 64, overlap=False)
+        assert a.first_s == pytest.approx(b.first_s, rel=1e-12)
+
+
+def test_micro_batches_never_beat_the_overlap_bound():
+    for micro in (2, 4):
+        p = ac.afd_microbatched(REAL, 1, 64, micro)
+        assert p.first_s >= ac.afd(REAL, 1, 1, 64, overlap=True).first_s
+
+
+def test_kv_handoff_bytes_per_token():
+    # 48 layers x (K, V) x 4 KV heads x 128 x 2 B = 96 KiB.
+    assert ac.kv_bytes_per_token(STOCK) == 48 * 2 * 4 * 128 * 2
+
+
 def test_dp_ep_runs_attention_on_half_the_sequences():
     p = ac.dp_ep(REAL, 64)
     A32 = ac.terms(REAL.with_(side="attention"), 32, "first")

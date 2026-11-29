@@ -337,8 +337,17 @@ def study_c3(out: Path = sw.RESULTS / "c3") -> Path:
     return sw.write_csv(rows, out / "link.csv")
 
 
+def dp_ep_bmax(base: sw.Setup, n: int) -> int:
+    """Largest total batch of DP attention + EP over n GPUs (each GPU: 1/n of the experts, its own KV)."""
+    return n * bmax(base.with_(side="both", moe_dp=n))
+
+
 def study_mn(out: Path = sw.RESULTS / "mn") -> Path:
-    """F5: m attention GPUs : one FFN group of n GPUs. Realism on; stock contrast at B = 32 and B_max."""
+    """F5: m attention GPUs : one FFN group of n GPUs. Realism on; stock contrast at B = 32 and B_max.
+
+    Baselines at the same GPU counts: DP attention + EP over n = 2, 4, 8, 16 GPUs (composed, same
+    transfer rules), each up to its own largest batch.
+    """
     rows = []
     for real in (True, False):
         base = sw.Setup(switches=sw.realism(real))
@@ -354,11 +363,201 @@ def study_mn(out: Path = sw.RESULTS / "mn") -> Path:
                         row["step_avg_straggler_ms"] = q.avg_s * 1e3
                         row["tok_per_s_per_gpu_straggler"] = q.row()["tok_per_s_per_gpu"]
                     rows.append(row)
+        for n in (2, 4, 8, 16):
+            lim_n = dp_ep_bmax(base, n)
+            per_gpu = [b for b in B_GRID if b <= lim_n // n] + [lim_n // n]
+            for b in sorted(set(per_gpu)) if real else sorted({32, lim_n // n}):
+                p = dp_ep(base, b * n, n)
+                rows.append({"realism": int(real), **p.row(), "m": n, "n": n, "b_max": lim_n,
+                             "pooled_tokens": b * n, "gemm_band_flag": int(b * n * K_DEFAULT / E_DEFAULT >= GEMM_BAND_TOKENS_PER_EXPERT)})
     return sw.write_csv(rows, out / "mn.csv")
 
 
+# ---------------------------------------------------------------------------- C5 micro-batches
+
+def afd_microbatched(base: sw.Setup, m: int, batch: int, micro: int, transfer: str = "fanout") -> Point:
+    """m:1 AFD with ``micro`` micro-batches taking turns (ping-pong), batch sequences per attention GPU.
+
+    Per layer: max(tA(b) + 2 tc(b) + tF(b), micro x max(tA(b), tF(b), tc(b))) with b = batch / micro
+    (the formula in docs/current_state.md). Each micro-batch re-reads the expert weights, so tF(b) is
+    taken from the simulator at the micro-batch size, not scaled down from tF(batch).
+    """
+    b = batch // micro
+    att = base.with_(side="attention")
+    ffn = base.with_(side="ffn")
+
+    def one(step):
+        A = terms(att, b, step)
+        F = terms(ffn, m * b, step)
+        hs = _hidden_bytes(base)
+        tc = base.link_latency_us * 1e-6 + m * b * hs / (base.link_bw_GBps * 1e9)
+        tA, tF = A["tA"], F["tF"]
+        layer = max(tA + 2 * tc + tF, micro * max(tA, tF, tc))
+        head = terms(att, batch, step)["head"]
+        return A["layers"] * layer + head, (tA, tF, tc)
+
+    f, (tA, tF, tc) = one("first")
+    l, _ = one("last")
+    return Point(f"afd_{m}:1", f"microbatch_{micro}", m + 1, m * batch, f, l,
+                 {"m": m, "n": 1, "micro": micro, "tA_us": tA * 1e6, "tF_us": tF * 1e6, "tc_us": tc * 1e6})
+
+
+def study_c5(out: Path = sw.RESULTS / "c5") -> Path:
+    """C5: what micro-batching costs, against the no-overlap time and the perfect-overlap bound."""
+    rows = []
+    for real in (False, True):
+        base = sw.Setup(switches=sw.realism(real))
+        lim = design_bmax(base)["afd_attention_gpu"]
+        for m in (1, 4):
+            for b in _grid(lim):
+                for micro in (1, 2, 4):
+                    if b % micro:
+                        continue
+                    if micro == 1:
+                        for ov in (False, True):
+                            rows.append({"realism": int(real), **afd(base, m, 1, b, overlap=ov).row(), "micro": 1, "b_max": lim})
+                    else:
+                        rows.append({"realism": int(real), **afd_microbatched(base, m, b, micro).row(), "b_max": lim})
+    return sw.write_csv(rows, out / "microbatch.csv")
+
+
+# ---------------------------------------------------------------------------- C6 mixed hardware
+
+def study_c6(out: Path = sw.RESULTS / "c6") -> Path:
+    """C6: attention side on one GPU type, FFN side on another (AFD 1:1 and 4:1), realism and stock."""
+    rows = []
+    pairs = [("a100", "a100"), ("a100", "h100"), ("h100", "a100"), ("h100", "h100"),
+             ("a100_2x_capacity", "a100"), ("a100", "a100_3x_bandwidth"), ("a100_2x_capacity", "a100_3x_bandwidth")]
+    for real in (False, True):
+        base = sw.Setup(switches=sw.realism(real))
+        for att_hw, ffn_hw in pairs:
+            b = bmax(base.with_(side="attention", hw=att_hw))
+            for m in (1, 4):
+                for ov in (False, True):
+                    p = afd(base, m, 1, b, overlap=ov, att_hw=att_hw, ffn_hw=ffn_hw)
+                    rows.append({"realism": int(real), "att_hw": att_hw, "ffn_hw": ffn_hw, **p.row(), "b_max": b})
+        for hw in ("a100", "h100", "a100_2x_capacity", "a100_3x_bandwidth"):
+            s = base.with_(hw=hw)
+            b = bmax(s.with_(side="both"))
+            rows.append({"realism": int(real), "att_hw": hw, "ffn_hw": hw, **single_gpu(s, b).row(), "b_max": b})
+    return sw.write_csv(rows, out / "mixed_hardware.csv")
+
+
+# ---------------------------------------------------------------------------- C7 pools of 8 GPUs
+
+KV_HANDOFF_SETUPS = ("2P+6D", "2P+3A+3F")
+
+
+def kv_bytes_per_token(base: sw.Setup) -> float:
+    tc = sw._timing(base)
+    head_dim = getattr(tc, "head_dim", None) or tc.hidden_dim // tc.num_heads
+    return 2.0 * tc.kv_heads * head_dim * tc.num_layers * float(tc.precision.activations)
+
+
+@functools.lru_cache(maxsize=256)
+def prefill(base: sw.Setup, batch: int) -> Tuple[float, bool]:
+    """(prefill seconds, fits in memory) for ``batch`` prompts on base.hw, from a full run."""
+    res = sw.full_run(base.with_(output=1, side="both"), batch)
+    return float(res["prefill_s"]), "over_capacity_gib" not in res
+
+
+def prefill_batch(base: sw.Setup, candidates: Iterable[int]) -> Tuple[int, float]:
+    """Largest candidate prefill batch that fits; returns (batch, prefill seconds)."""
+    best = None
+    for b in sorted(candidates):
+        t, fits = prefill(base, b)
+        if not fits:
+            break
+        best = (b, t)
+    if best is None:
+        raise RuntimeError(f"no prefill batch fits for {base}")
+    return best
+
+
+def _decode_units(base: sw.Setup, gpus: int, overlap: bool) -> List[Tuple[str, int, int, Point]]:
+    """Homogeneous decode-unit options for ``gpus`` GPUs: (name, unit size, units, point at B_max)."""
+    lim = design_bmax(base)
+    opts = [("single", 1, single_gpu(base, lim["single"])), ("tp2", 2, tp2(base, lim["tp2"])),
+            ("dp_ep2", 2, dp_ep(base, lim["dp_ep2"] - lim["dp_ep2"] % 2))]
+    for m, n in itertools.product(range(1, 8), (1, 2, 4)):
+        if m + n <= gpus:
+            opts.append((f"afd_{m}:{n}", m + n, afd(base, m, n, lim["afd_attention_gpu"], overlap=overlap)))
+    out = []
+    for name, size, p in opts:
+        units = gpus // size
+        if units >= 1:
+            out.append((name, size, units, p))
+    return out
+
+
+def pool_system(base: sw.Setup, prompt: int, output: int, prefill_gpus: int, unit: Tuple[str, int, int, Point],
+                p_batch: int, t_prefill: float, kv_link: Tuple[float, float]) -> Dict[str, object]:
+    """Disaggregated prefill pool + decode units. Steady state, no queueing."""
+    name, size, units, p = unit
+    prefill_rate = prefill_gpus * p_batch / t_prefill
+    decode_rate = units * p.batch_total / (output * p.avg_s)
+    req = min(prefill_rate, decode_rate)
+    bw, alpha = kv_link
+    handoff = alpha + prompt * kv_bytes_per_token(base) / bw
+    gpus = prefill_gpus + units * size
+    return {"prefill_gpus": prefill_gpus, "decode_unit": name, "units": units, "decode_gpus": units * size,
+            "gpus_used": gpus, "prefill_batch": p_batch, "prefill_s": t_prefill, "decode_batch_per_unit": p.batch_total,
+            "decode_step_ms": p.avg_s * 1e3, "prefill_req_s": prefill_rate, "decode_req_s": decode_rate,
+            "req_s": req, "tok_s": output * req, "tok_s_per_gpu": output * req / 8.0,
+            "ttft_s": t_prefill + handoff, "kv_handoff_s": handoff, "ms_per_token": p.avg_s * 1e3}
+
+
+def unified_system(base: sw.Setup, prompt: int, output: int, unit: str, p_batch: int, t_prefill: float) -> Dict[str, object]:
+    """Every GPU (or TP2 pair) prefills its own batch in chunks, then decodes it (static batches)."""
+    lim = design_bmax(base)
+    if unit == "single":
+        size, b, p = 1, lim["single"], single_gpu(base, lim["single"])
+    else:
+        size, b, p = 2, lim["tp2"], tp2(base, lim["tp2"])
+    units = 8 // size
+    t_fill = math.ceil(b / p_batch) * t_prefill
+    cycle = t_fill + output * p.avg_s
+    req = units * b / cycle
+    return {"prefill_gpus": 0, "decode_unit": unit, "units": units, "decode_gpus": 8, "gpus_used": 8,
+            "prefill_batch": p_batch, "prefill_s": t_prefill, "decode_batch_per_unit": b, "decode_step_ms": p.avg_s * 1e3,
+            "prefill_req_s": "", "decode_req_s": "", "req_s": req, "tok_s": output * req, "tok_s_per_gpu": output * req / 8.0,
+            "ttft_s": t_fill, "kv_handoff_s": 0.0, "ms_per_token": p.avg_s * 1e3}
+
+
+def study_c7(out: Path = sw.RESULTS / "c7") -> Path:
+    """C7: 8 GPUs, four named setups plus a search over every split, on the slides' 16-point grid."""
+    rows = []
+    for real in (False, True):
+        for prompt, output in itertools.product((1024, 32768), (32, 128)):
+            base = sw.Setup(prompt=prompt, output=output, switches=sw.realism(real))
+            cands = (1, 2) if prompt > 8192 else (4, 8, 16, 24, 32, 48, 64)
+            p1, t1 = prefill_batch(base, cands)
+            p2, t2 = prefill_batch(base.with_(hw="a100_tp2"), cands)
+            for bw, lat in itertools.product((25, 400), (1, 20)):
+                link = (bw * 1e9, lat * 1e-6)
+                s = base.with_(link_bw_GBps=float(bw), link_latency_us=float(lat))
+                tag = {"realism": int(real), "prompt": prompt, "output": output, "bw_GBps": bw, "latency_us": lat}
+                rows.append({**tag, "setup": "8 single (unified)", "overlap": "", **unified_system(s, prompt, output, "single", p1, t1)})
+                rows.append({**tag, "setup": "4 x TP2 (unified)", "overlap": "", **unified_system(s, prompt, output, "tp2", p2, t2)})
+                rows.append({**tag, "setup": "2P+6D", "overlap": "",
+                             **pool_system(s, prompt, output, 2, ("single", 1, 6, single_gpu(s, design_bmax(s)["single"])), p1, t1, link)})
+                for ov in (False, True):
+                    afd_unit = ("afd_1:1", 2, 3, afd(s, 1, 1, design_bmax(s)["afd_attention_gpu"], overlap=ov))
+                    rows.append({**tag, "setup": "2P+3A+3F", "overlap": int(ov), **pool_system(s, prompt, output, 2, afd_unit, p1, t1, link)})
+                    # Search: every prefill pool size and every homogeneous decode unit.
+                    best = None
+                    for pg in range(1, 8):
+                        for unit in _decode_units(s, 8 - pg, ov):
+                            r = pool_system(s, prompt, output, pg, unit, p1, t1, link)
+                            if best is None or r["tok_s_per_gpu"] > best["tok_s_per_gpu"]:
+                                best = r
+                    rows.append({**tag, "setup": "best split (search)", "overlap": int(ov), **best})
+    return sw.write_csv(rows, out / "pools.csv")
+
+
 def main(argv: Optional[List[str]] = None) -> None:
-    studies = {"c1": study_c1, "c2": study_c2, "c3": study_c3, "mn": study_mn}
+    studies = {"c1": study_c1, "c2": study_c2, "c3": study_c3, "mn": study_mn, "c5": study_c5, "c6": study_c6,
+               "c7": study_c7}
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("study", choices=sorted(studies) + ["all"])
     args = parser.parse_args(argv)
