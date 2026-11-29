@@ -217,54 +217,53 @@ the FFN time. C1's hand estimate of about 48 ms at B = 365 was low.
 
 ## Left to do
 
+Everything in the plan is done on branch `straight_shot` (2026-11-29). The results and the story are
+in [summary.md](summary.md); the CSVs are under `results/`.
+
 ### Required by PROJECTS.md
 
-- [x] **Largest batch per side.** Done (uncommitted): attention GPU 365 / 386, single GPU 109 /
-  115, FFN GPU ≈ 486,000 (output 256 / 128). See "Per-side memory and largest batch" above.
-  Still to do: reproduce these from `afd_sweep.py` (P5) rather than by hand.
-- [ ] **Run the official evaluation.** Use B = 32, prompt 2048, output **128** (`seq_len: 2176`,
-  `decode_len: 128`) and **256** (`seq_len: 2304`, `decode_len: 256`). Run all five modes for
-  each output length.
-  - The committed YAML still has `global_batch_size: 8`, so either set it to 32 or keep eval
-    configs or a sweep script in the repo so the numbers can be reproduced.
-- [x] **Decide how to handle prefill going over memory at B = 32.** The baseline prefill peak is
-  81.42 GiB. **Decided (2026-11-28):** report it as is, with a footnote saying 18.55 GiB of it
-  is logits for every prompt token (about 63 GiB with last-token logits, hand estimate). P7 is
-  deferred.
+- [x] **Largest batch per side**: reproduced by `afd_sweep.py` (`results/r/r3_memory.csv`).
+- [x] **Official evaluation**: `python afd_sweep.py r` (10 full runs, `results/r/`, tables R1–R3).
+- [x] **Prefill over memory at B = 32**: reported as-is, with the logits footnote. P7 is deferred.
+- [ ] **Deferred (decision 8):** whether to set `global_batch_size: 32` in the committed model YAML
+  so `run_perf.py` alone reproduces the required point. Decide once the results are final.
 
-### Going further (PROJECTS.md asks for our own case studies)
+### Case studies and validation
 
-- [ ] **Sweep batch size.** Find where attention catches up with the FFN, i.e. where overlap
-  stops being FFN-bound.
-- [ ] **Sweep context length.** Attention and KV grow with context, but the FFN doesn't.
-- [ ] **Sweep link bandwidth and latency.** Find when the transfer becomes the bottleneck.
-- [x] **Sensitivity to kernel-launch overhead.** Done with the MoE realism switches (see
-  Decisions). Run every case study with them off and on.
-- [ ] **Optional: another model or hardware**, for example a model with fewer, larger experts.
-- [ ] **FFN-side parallelism and m attention : n FFN GPUs** (pyramid = 1 : n). Plan, first
-  composed numbers and decisions to confirm: [proposed_ffn_parallelism.md](proposed_ffn_parallelism.md).
+- [x] V1 (`results/v1/`), V2 (`results/v2/`, sources in [validation_sources.md](validation_sources.md)), V3
+  (paper quotes in validation_sources.md).
+- [x] C1 frontier with 2-GPU baselines, C2 context, C3 link, the m:n sweep (replaces C4), C5
+  micro-batches, C6 mixed hardware (two what-if files in `configs/hardware-config/afd_whatif/`),
+  C7 8-GPU pools, C8 dense Llama-3.1-8B (adds the dense memory split).
+- [x] F3: `moe_active_experts` with an expert pool.
 
 ### Housekeeping
 
-- [x] **Tests.** `tests/test_afd_split.py`. Timing: the default is `both`; a free link reproduces
-  `both` exactly (neutral check); attention + ffn = both; no_overlap − both = 2·tc; overlap =
-  max(tA, tF, tc), and link-bound on a slow link; the output head is on the attention GPU. Memory:
-  non-split modes are unchanged; the sides partition single-GPU static memory; hand values for
-  weights, embedding/head and KV; activations are split by kind; dense models raise. Opt-in
-  (`RAPID_AFD_SLOW=1`, about 50 s): decode peaks 63.63 / 9.61 / 54.03 GiB at the required point.
-  Each of three mutations (KV left on FFN, wrong kinds dropped, two-way tc in overlap) fails one test.
-  P4: the parts add up to tA and tF; the terms don't depend on `afd_side`; `moe_dp` = 2 splits out
-  dispatch and combine; no line without `project_param`; and the line rebuilds every sampled step
-  (decode only, all five modes).
-- [ ] **Write the report:** setup, the modeling choices above, results tables, case studies, and
-  limitations.
+- [x] **Tests**: `tests/test_afd_*.py`, about 150 tests in about 7 s. Beyond the P3/P4/P8 tests
+  listed in earlier commits:
+  - the sweep layer equals direct simulator calls;
+  - the composition reproduces the simulator exactly (1:1, and two hops for every n);
+  - F3;
+  - the dense memory split;
+  - the what-if files differ from their sources only where declared.
+- [x] **Report**: replaced by a brief [summary.md](summary.md) (decision 13).
 
 ## How to run
 
 ```bash
-uv sync    # once; .python-version pins 3.12 (pandas 2.3.1 has no wheel for Python 3.14)
-uv run python -m pytest tests/ -q                       # about 1 s
-RAPID_AFD_SLOW=1 uv run python -m pytest tests/test_afd_split.py -q   # + end-to-end memory, ~50 s
+uv sync                                    # once; .python-version pins 3.12
+uv run python -m pytest tests/ -q          # about 7 s
+RAPID_AFD_SLOW=1 uv run python -m pytest tests/test_afd_split.py -q   # + end-to-end memory
+uv run python afd_sweep.py r               # required evaluation -> results/r/, prints R1-R3
+uv run python afd_sweep.py v1              # instructor-number check -> results/v1/
+uv run python afd_sweep.py v2              # published-number check -> results/v2/
+uv run python afd_compose.py all           # C1-C3, m:n, C5-C8 -> results/<study>/ (C7 about 10 min)
+uv sync --group plots && uv run --group plots python results/plot.py  # -> results/figures/
+```
+
+A single simulator run, as the course documents it:
+
+```bash
 uv run python run_perf.py \
   --hardware_config configs/hardware-config/course_project/a100_80GB_1gpu.yaml \
   --model_config configs/model-config/course_project/qwen3_30b_a3b_inf.yaml

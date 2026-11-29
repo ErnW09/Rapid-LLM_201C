@@ -1,6 +1,8 @@
 # Proposal: results, validation and case studies (Project 1, AFD)
 
-**Status:** proposal, nothing run yet (2026-11-25, branch `proj_imp` at `f8c331b`). See
+**Status:** written 2026-11-25 as a proposal. **Everything here except P7 was carried out on 2026-11-29
+(branch `straight_shot`).** The results and story are in [summary.md](summary.md). The hypotheses
+below are kept as written, so they can be checked against the results. See
 [current_state.md](current_state.md) for what exists and [proposed_memory.md](proposed_memory.md)
 for the per-side memory design this plan depends on.
 
@@ -67,7 +69,7 @@ Time per decode step:
 | P2 | **Done (`f3149f2`).** `no_overlap` = original layer time + 2·`tc` | With a free link it is exactly `both` (verified), which passes the neutral check. |
 | P3 | **Done (2026-11-27, uncommitted).** Per-side memory and largest batch | Attention GPU 365 / 386, single GPU 109 / 115 (output 256 / 128). See [current_state.md](current_state.md). Every case study needs B_max. |
 | P4 | **Done (2026-11-28, uncommitted).** Print an AFD breakdown line | At each sampled decode step, print `tA`, `tF`, one-way `tc` and `h` (per layer), with tF split into router, experts, dispatch and combine. Then a script can compose C3 to C7 without re-running the simulator. Format: [current_state.md](current_state.md#afd-breakdown-line-p4-2026-11-28-uncommitted). |
-| P5 | Sweep driver `afd_sweep.py` | Already proposed in proposed_memory.md. Extend it to take a grid (model, hardware, B, S, O, `afd_side`, switches) and append one CSV row per run under `results/`. A run takes about 1.6 s, so grids of hundreds of runs are fine. |
+| P5 | **Done (2026-11-28, `straight_shot`).** Sweep driver `afd_sweep.py` (plus `afd_compose.py` for C1–C8; results in [summary.md](summary.md)) | Already proposed in proposed_memory.md. Extend it to take a grid (model, hardware, B, S, O, `afd_side`, switches) and append one CSV row per run under `results/`. A run takes about 1.6 s, so grids of hundreds of runs are fine. |
 | P6 | **Done.** Realism switches `moe_single_launch` and `moe_active_experts`, off by default | (a) charge the kernel launch once per grouped expert GEMM instead of once per expert; (b) price only the experts that receive tokens, E·(1 − (1 − k/E)^B). Why and measured effects: [moe_realism_switches.md](moe_realism_switches.md). See V2. |
 | P7 | Last-token prefill logits (if approved) | Prefill builds logits for every prompt token: 0.58 GiB per sequence at S = 2048 and 9.27 GiB at S = 32K. That limits the prefill batch and breaks C7. Add a `project_param` switch, off by default. |
 | P8 | **Done (2026-11-27, uncommitted).** Tests | `tests/test_afd_split.py`: the neutral check (P2), attention + FFN = both, no-overlap − both = 2·`tc` per layer, and the memory checks listed in proposed_memory.md. |
