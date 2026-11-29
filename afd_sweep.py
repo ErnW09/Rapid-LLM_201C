@@ -53,7 +53,14 @@ RESULTS = ROOT / "results"
 MODELS = {
     "qwen3_30b_a3b": "configs/model-config/course_project/qwen3_30b_a3b_inf.yaml",
     "llama3_8b": "configs/model-config/course_project/Llama3.1-8B_inf.yaml",
+    "qwen3_16x6144_top1": "configs/model-config/afd_variants/qwen3_30b_a3b_16x6144_top1.yaml",
 }
+
+# V2 reference measurements (docs/validation_sources.md): (label, batch, prompt, output, ms per token).
+V2_MEASURED = (
+    ("A1 blog: A100-SXM4-80GB, SGLang, concurrency 2, 512 in / 128 out", 2, 512, 128, 9.10),
+    ("A2 EVICT paper: A100 SXM4 80GB, SGLang, batch 1 (lengths not stated; 512/128 assumed)", 1, 512, 128, 1e3 / 144.46),
+)
 HARDWARE = {
     "a100": "configs/hardware-config/course_project/a100_80GB_1gpu.yaml",
     "a100_tp2": "configs/hardware-config/course_project/a100_80GB.yaml",
@@ -568,9 +575,34 @@ def study_v1() -> Path:
     return write_csv(rows, RESULTS / "v1" / "v1.csv")
 
 
+def study_v2() -> Path:
+    """V2: single-GPU decode step against published measurements, stock and realism, plus the
+    16-larger-experts variant that separates kernel-launch cost from weight reads."""
+    rows = []
+    for label, b, prompt, output, measured in V2_MEASURED:
+        for real in (False, True):
+            s = Setup(prompt=prompt, output=output, switches=realism(real))
+            f, l = breakdown(s, b, "first"), breakdown(s, b, "last")
+            avg = 0.5 * (f["step_s"] + l["step_s"])
+            rows.append({"kind": "measured", "label": label, **s.record(), "batch": b,
+                         "sim_ms_per_token": avg * 1e3, "measured_ms_per_token": measured,
+                         "ratio_sim_over_measured": avg * 1e3 / measured,
+                         "experts_us": f["experts"] * 1e6, "tA_us": f["tA"] * 1e6, "tF_us": f["tF"] * 1e6})
+    for model in ("qwen3_30b_a3b", "qwen3_16x6144_top1"):
+        for b in (1, 8, 32, 109):
+            for sw_name, sws in (("stock", STOCK), ("single_launch", {"moe_single_launch": True, "moe_active_experts": False}),
+                                 ("realism", REALISM)):
+                s = Setup(model=model, switches=sws)
+                f = breakdown(s, b, "first")
+                rows.append({"kind": "variant", "label": sw_name, **s.record(), "batch": b,
+                             "sim_ms_per_token": f["step_s"] * 1e3, "experts_us": f["experts"] * 1e6,
+                             "tA_us": f["tA"] * 1e6, "tF_us": f["tF"] * 1e6})
+    return write_csv(rows, RESULTS / "v2" / "v2.csv")
+
+
 def main(argv: Optional[List[str]] = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("study", choices=["r", "r_tables", "v1"])
+    parser.add_argument("study", choices=["r", "r_tables", "v1", "v2"])
     parser.add_argument("--workers", type=int, default=6)
     args = parser.parse_args(argv)
     if args.study == "r":
@@ -581,6 +613,8 @@ def main(argv: Optional[List[str]] = None) -> None:
         print(r_tables())
     elif args.study == "v1":
         print(study_v1().relative_to(ROOT))
+    elif args.study == "v2":
+        print(study_v2().relative_to(ROOT))
 
 
 if __name__ == "__main__":

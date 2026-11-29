@@ -1,0 +1,40 @@
+# Model: Qwen3-30B-A3B variant with fewer, larger experts (Project 1, validation V2). Not a real model.
+# Source: course_project/qwen3_30b_a3b_inf.yaml, unchanged except the moe block: 128 experts x 768, top-8
+# -> 16 experts x 6144, top-1. Total expert parameters (16 x 6144 = 128 x 768) and active expert
+# parameters per token (1 x 6144 = 8 x 768) are the same, and so are the tokens per expert, but there are
+# 8x fewer expert GEMMs to launch. Comparing it with the original separates launch cost from weight reads.
+
+model_param:
+  mode: "LLM"                         # LLM, or GEMM for a single matrix multiply
+  run_type: "inference"               # inference or training
+  model_type: "llama"                 # gpt (GELU MLP), llama (SwiGLU), deepseek_v3 or glm4_moe
+  tied_embeddings: false              # input embedding shared with the output head (memory only)
+  global_batch_size: 8                # sequences served together (B)
+  gradient_accumulation_steps: 1      # training only; leave at 1
+  seq_len: 2304                       # prefill + decode tokens
+  decode_len: 256                     # decode tokens (output length)
+  hidden_dim: 2048                    # hidden size (H)
+  num_layers: 48                      # transformer layers
+  vocab_size: 151936                  # vocabulary size
+  intermediate_size: 6144             # dense feed-forward width
+  attention:
+    attention_type: "gqa"             # mha, gqa or mla
+    num_heads: 32                     # query heads
+    kv_heads: 4                       # key/value heads
+    head_dim: 128                     # width of one head (default hidden_dim / num_heads)
+    use_flashattention: true          # price attention as FlashAttention
+    attention_tile_size: 128          # FlashAttention tile size
+  moe:
+    num_experts: 16                   # variant: 16 instead of 128
+    top_k: 1                          # variant: 1 instead of 8
+    moe_intermediate_size: 6144       # variant: 6144 instead of 768
+    n_shared_experts: 0               # always-on shared experts
+    moe_layer_freq: 1                 # every Nth layer is an MoE layer
+    first_k_dense_replace: 0          # the first k layers are dense
+
+project_param:                        # Project 1 (AFD)
+  afd_side: "both"                    # decode only: both, attention, ffn, no_overlap or overlap
+  afd_link_bw_GBps: 100               # attention<->FFN link bandwidth (GB/s, each direction)
+  afd_link_latency_us: 5              # latency per transfer (µs)
+  moe_single_launch: false            # true: one launch per grouped expert GEMM (fused MoE), not one per expert
+  moe_active_experts: false           # true: price only the experts the batch touches, E·(1 − (1 − k/E)^tokens)
