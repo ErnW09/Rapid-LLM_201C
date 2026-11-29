@@ -411,13 +411,14 @@ def study_c5(out: Path = sw.RESULTS / "c5") -> Path:
         for m in (1, 4):
             for b in _grid(lim):
                 for micro in (1, 2, 4):
-                    if b % micro:
+                    if b < micro:
                         continue
+                    b_used = b - b % micro  # e.g. 364 at B_max = 365, so the largest batch is covered
                     if micro == 1:
                         for ov in (False, True):
                             rows.append({"realism": int(real), **afd(base, m, 1, b, overlap=ov).row(), "micro": 1, "b_max": lim})
                     else:
-                        rows.append({"realism": int(real), **afd_microbatched(base, m, b, micro).row(), "b_max": lim})
+                        rows.append({"realism": int(real), **afd_microbatched(base, m, b_used, micro).row(), "b_max": lim})
     return sw.write_csv(rows, out / "microbatch.csv")
 
 
@@ -454,11 +455,27 @@ def kv_bytes_per_token(base: sw.Setup) -> float:
     return 2.0 * tc.kv_heads * head_dim * tc.num_layers * float(tc.precision.activations)
 
 
-@functools.lru_cache(maxsize=256)
+_PREFILL: Dict[Tuple[sw.Setup, int], Tuple[float, bool]] = {}
+
+
+def _prefill_key(base: sw.Setup, batch: int) -> Tuple[sw.Setup, int]:
+    # Prefill does not depend on the output length, the AFD side or the AFD link.
+    return base.with_(output=1, side="both", link_bw_GBps=100.0, link_latency_us=5.0), int(batch)
+
+
+def prefill_runs(jobs: Iterable[Tuple[sw.Setup, int]], workers: int = 6) -> None:
+    """Run the missing prefill full runs in parallel and cache them."""
+    todo = sorted({_prefill_key(s, b) for s, b in jobs} - set(_PREFILL), key=str)
+    for setup, batch, res in sw.full_runs(todo, workers=workers):
+        _PREFILL[(setup, batch)] = (float(res["prefill_s"]), "over_capacity_gib" not in res)
+
+
 def prefill(base: sw.Setup, batch: int) -> Tuple[float, bool]:
     """(prefill seconds, fits in memory) for ``batch`` prompts on base.hw, from a full run."""
-    res = sw.full_run(base.with_(output=1, side="both"), batch)
-    return float(res["prefill_s"]), "over_capacity_gib" not in res
+    key = _prefill_key(base, batch)
+    if key not in _PREFILL:
+        prefill_runs([key], workers=1)
+    return _PREFILL[key]
 
 
 def prefill_batch(base: sw.Setup, candidates: Iterable[int]) -> Tuple[int, float]:
@@ -527,10 +544,13 @@ def unified_system(base: sw.Setup, prompt: int, output: int, unit: str, p_batch:
 def study_c7(out: Path = sw.RESULTS / "c7") -> Path:
     """C7: 8 GPUs, four named setups plus a search over every split, on the slides' 16-point grid."""
     rows = []
+    cands_for = {1024: (4, 8, 16, 24, 32, 48, 64), 32768: (1, 2)}
+    prefill_runs([(sw.Setup(prompt=p, switches=sw.realism(r), hw=hw), b)
+                  for r in (False, True) for p, cands in cands_for.items() for hw in ("a100", "a100_tp2") for b in cands])
     for real in (False, True):
         for prompt, output in itertools.product((1024, 32768), (32, 128)):
             base = sw.Setup(prompt=prompt, output=output, switches=sw.realism(real))
-            cands = (1, 2) if prompt > 8192 else (4, 8, 16, 24, 32, 48, 64)
+            cands = cands_for[prompt]
             p1, t1 = prefill_batch(base, cands)
             p2, t2 = prefill_batch(base.with_(hw="a100_tp2"), cands)
             for bw, lat in itertools.product((25, 400), (1, 20)):
