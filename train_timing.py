@@ -2290,19 +2290,31 @@ class TimeCalculationLLM(TimeCalculation):
         With uniform random top-k routing, one token misses a given expert with
         probability 1 - k/E, so n tokens touch E * (1 - (1 - k/E)**n) distinct
         experts on average. Returns (active experts, routed tokens per active
-        expert rounded up). Supported only when one GPU holds every expert.
+        expert rounded up) for one GPU.
+
+        Expert parallelism (F3, inference only): the pool of tp * moe_dp GPUs
+        serves the same tokens, and each GPU holds experts_per_rank = E / pool
+        experts. Each GPU then touches experts_per_rank * (1 - (1 - k/E)**n)
+        of its experts on average and receives n * k / pool routed tokens. This
+        is the mean GPU; the busiest one (the straggler) is left to the
+        composition script (afd_compose.py). With one GPU it reduces to the
+        formula above.
         """
         num_experts = int(self.moe_num_experts)
         top_k = int(self.moe_top_k)
-        if int(experts_per_rank) != num_experts:
-            raise NotImplementedError(
-                "project_param.moe_active_experts needs one GPU holding every expert "
-                f"(experts_per_rank={experts_per_rank}, num_experts={num_experts})."
-            )
+        per_rank = int(experts_per_rank)
+        pool = max(1, int(self._moe_local_share_divisor()))
+        if per_rank != num_experts:
+            run_type = str(getattr(getattr(self, "model", None), "run_type", "training")).lower()
+            if run_type != "inference" or per_rank * pool != num_experts:
+                raise NotImplementedError(
+                    "project_param.moe_active_experts needs an inference expert pool that splits the "
+                    f"experts evenly (experts_per_rank={per_rank}, pool={pool}, num_experts={num_experts})."
+                )
         tokens = int(tokens_owner)
-        routed = tokens * top_k
-        expected = num_experts * (1.0 - (1.0 - top_k / num_experts) ** tokens)
-        active = max(1, min(num_experts, routed, int(round(expected))))
+        routed = -(-tokens * top_k // pool)
+        expected = per_rank * (1.0 - (1.0 - top_k / num_experts) ** tokens)
+        active = max(1, min(per_rank, routed, int(round(expected))))
         return active, -(-routed // active)
 
     def get_moe_ffn_f(

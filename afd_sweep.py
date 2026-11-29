@@ -89,6 +89,11 @@ class Setup:
     pp: Optional[int] = None
     moe_dp: Optional[int] = None
 
+    def __post_init__(self):
+        # Accept a dict of switches; store a sorted tuple so Setup stays hashable (it keys caches).
+        if isinstance(self.switches, dict):
+            object.__setattr__(self, "switches", tuple(sorted(self.switches.items())))
+
     @property
     def seq_len(self) -> int:
         return self.prompt + self.output

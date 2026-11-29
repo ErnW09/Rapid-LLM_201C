@@ -52,7 +52,9 @@ def test_active_expert_count(tokens, expected):
     assert _timing()._moe_active_experts(tokens, 128) == expected
 
 
-def test_active_experts_needs_one_gpu_with_every_expert():
+def test_active_experts_rejects_a_pool_that_does_not_split_the_experts():
+    # One GPU (pool of 1) cannot hold only 64 of the 128 experts. Expert pools are covered in
+    # tests/test_afd_active_experts_ep.py (F3).
     with pytest.raises(NotImplementedError):
         _timing()._moe_active_experts(32, 64)
 
