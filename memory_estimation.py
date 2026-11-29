@@ -224,17 +224,29 @@ class MemoryEstimator:
             lm_head_static_bytes = 0.0
 
         if afd_split:
-            # Only MoE layers are split; a dense layer's FFN weights would land on the wrong GPU.
-            moe_mask = list(getattr(tc, "moe_layer_mask", []) or [])
-            if mode != "inference" or not use_moe or not moe_mask or not all(moe_mask):
-                raise NotImplementedError(
-                    f"afd_side={afd_side!r} memory split supports inference on models whose "
-                    "layers are all MoE (dense-layer split not implemented)."
-                )
+            if mode != "inference":
+                raise NotImplementedError(f"afd_side={afd_side!r} memory split supports inference only.")
             if afd_side == "ffn":
                 # Embedding and output head live on the attention GPU.
                 embedding_static_bytes = 0.0
                 lm_head_static_bytes = 0.0
+            # Dense layers (C8): the attention GPU keeps Q, K, V, O; the FFN GPU keeps the MLP.
+            # Same parameter split as the simulator's own count (_param_stats_per_rank).
+            attention_params_dense = float(tc._attention_param_total_per_rank(tc.hidden_dim))
+            side_params_dense = (
+                attention_params_dense
+                if afd_side == "attention"
+                else float(params_per_layer_per_rank) - attention_params_dense
+            )
+            split_weight_dense = side_params_dense * bytes_per_param_weight
+            transformer_mem_layer_dense += split_weight_dense - transformer_static_layer_dense
+            weight_memory_layer_dense = split_weight_dense
+            transformer_static_layer_dense = split_weight_dense
+            if not use_moe:
+                # The MoE copies were taken from the dense values above; keep them equal.
+                transformer_mem_layer_moe = transformer_mem_layer_dense
+                transformer_static_layer_moe = transformer_static_layer_dense
+                weight_memory_layer_moe = weight_memory_layer_dense
 
         if use_moe:
             moe_intermediate = int(getattr(tc, "moe_intermediate_size", tc.intermediate_size))

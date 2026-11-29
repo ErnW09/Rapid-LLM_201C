@@ -312,9 +312,10 @@ def test_side_activations_are_split_by_kind():
     assert one["transient_bytes_by_kind_moe"][MemKind.SOFTMAX] > 0
 
 
-def test_dense_layers_are_not_split():
-    with pytest.raises(NotImplementedError):
-        _decode_memory("attention", model_yaml=DENSE_YAML)
+def test_dense_layers_are_split_too():
+    # C8 added the dense-layer split; its checks are in tests/test_afd_dense_split.py.
+    d = _decode_memory("attention", model_yaml=DENSE_YAML)
+    assert d["weight_mem_per_layer_dense"] > 0
 
 
 # ---------------------------------------------------------------- end to end (opt-in)

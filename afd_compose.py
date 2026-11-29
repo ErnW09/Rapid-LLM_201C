@@ -193,7 +193,7 @@ def tp2(base: sw.Setup, batch: int, *, corrected: bool = True) -> Point:
     def one(step):
         d = terms(s, batch, step)
         layer = d["layer"]
-        if corrected:
+        if corrected and (d["dispatch"] + d["combine"]) > 0:  # dense layers have nothing to correct
             # Tokens are already on both GPUs: no dispatch. Combine = one B x H reduction over the TP
             # group, priced like the attention output reduction of the same tensor.
             layer = layer - d["dispatch"] - d["combine"] + d.get("comm_output_proj", 0.0)
@@ -555,9 +555,44 @@ def study_c7(out: Path = sw.RESULTS / "c7") -> Path:
     return sw.write_csv(rows, out / "pools.csv")
 
 
+# ---------------------------------------------------------------------------- C8 dense model
+
+def study_c8(out: Path = sw.RESULTS / "c8") -> Path:
+    """C8: dense Llama-3.1-8B. Largest batch per side, then the C1 frontier against 2-GPU baselines.
+
+    The realism switches only change MoE layers, so a dense model has one setting. DP attention + EP
+    does not apply (no experts); TP2 has no MoE dispatch to correct.
+    """
+    base = sw.Setup(model="llama3_8b")
+    lim = {
+        "single": bmax(base.with_(side="both")),
+        "afd_attention_gpu": bmax(base.with_(side="attention")),
+        "afd_ffn_gpu": bmax(base.with_(side="ffn")),
+        "tp2": bmax(base.with_(side="both", hw="a100_tp2")),
+        "pp2": bmax(base.with_(side="both", pp=2)),
+    }
+    rows = [{"kind": "memory", "design": k, "b_max": v,
+             "decode_peak_b32_gib": sw.decode_peak_gib(base.with_(side={"single": "both", "afd_attention_gpu": "attention",
+                                                                           "afd_ffn_gpu": "ffn"}.get(k, "both"),
+                                                                     **({"hw": "a100_tp2"} if k == "tp2" else {}),
+                                                                     **({"pp": 2} if k == "pp2" else {})), 32)}
+            for k, v in lim.items()]
+    for b in _grid(lim["single"]):
+        rows.append({"kind": "frontier", **single_gpu(base, b).row(), "b_max": lim["single"]})
+    for b in _grid(lim["afd_attention_gpu"]):
+        for m in (1, 2, 4):
+            for ov in (False, True):
+                rows.append({"kind": "frontier", **afd(base, m, 1, b, overlap=ov).row(), "b_max": lim["afd_attention_gpu"]})
+    for b in _grid(lim["tp2"]):
+        rows.append({"kind": "frontier", **tp2(base, b, corrected=False).row(), "b_max": lim["tp2"]})
+    for b in _grid(lim["pp2"]):
+        rows.append({"kind": "frontier", **pp2(base, b).row(), "b_max": lim["pp2"]})
+    return sw.write_csv(rows, out / "dense.csv")
+
+
 def main(argv: Optional[List[str]] = None) -> None:
     studies = {"c1": study_c1, "c2": study_c2, "c3": study_c3, "mn": study_mn, "c5": study_c5, "c6": study_c6,
-               "c7": study_c7}
+               "c7": study_c7, "c8": study_c8}
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("study", choices=sorted(studies) + ["all"])
     args = parser.parse_args(argv)
