@@ -172,6 +172,18 @@ and 1 / 20 µs. Values are system tok/s per GPU:
   | AFD 4:1 | 3,596 |
   | TP2 | 3,161 |
 
+### 10. Compared with published AFD systems (V3)
+
+The trends point the same way as the papers. Their absolute gains are larger, because they compare
+against real engines at production scale, which we don't model.
+- **MegaScale-Infer** reports up to 1.90× per-GPU decode throughput over TensorRT-LLM.
+  - It needs at least 3 micro-batches and a custom M2N transfer library.
+  - In its DBRX sweep, attention stays the bottleneck until about 8 attention replicas.
+  - That matches our finding that AFD is attention-bound and needs m:1 with overlap.
+- **StepFun's Step-3** scales attention instances with context ("2A2F" at 4K, "4A2F" at 8K) while
+  the FFN side stays fixed, consistent with C2.
+- **DistServe** finds the KV handoff negligible on NVLink/InfiniBand, as C7 does for throughput.
+
 ## Limitations (documented, not changed)
 
 - **Decode attention is priced as many small GEMMs,** at 1.2–2.0× its KV-read time. This penalizes
