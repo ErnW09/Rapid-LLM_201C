@@ -110,6 +110,9 @@ def _emit_memory_summary(run_type: str, summary: Dict[str, object]) -> None:
         print(f"  Prefill peak (per gpu): {float(summary.get('prefill_peak_gb', 0.0)):.2f} GiB")
         print(f"  Final decode peak (per gpu): {float(summary.get('decode_peak_gb', 0.0)):.2f} GiB")
         print(f"  Max peak (per gpu): {float(summary.get('max_peak_gb', 0.0)):.2f} GiB")
+        if summary.get("afd_decode_peak_gb") is not None:
+            # Project 1 (AFD): this side's decode peak, judged without the one-GPU prefill.
+            print(f"  AFD {summary['afd_side']} GPU decode peak: {float(summary['afd_decode_peak_gb']):.2f} GiB")
     else:
         print("Memory-only training estimation")
         print(f"  Peak (per gpu): {float(summary.get('peak_gb', 0.0)):.2f} GiB")

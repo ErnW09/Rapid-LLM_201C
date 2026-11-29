@@ -885,6 +885,7 @@ def estimate_inference_memory(exp_hw_config, exp_model_config, **kwargs):
     intermediate_size = tc.intermediate_size
     decode_len = int(getattr(tc.model, "decode_len", 0) or 0)
     prefill_len = max(0, int(seq_len) - decode_len)
+    afd_side = (getattr(tc, "project_param", None) or {}).get("afd_side")
 
     mem_estimator = MemoryEstimator(tc)
     num_SMs = tc.hw_config.tech_config.core.num_bundles
@@ -1017,6 +1018,8 @@ def estimate_inference_memory(exp_hw_config, exp_model_config, **kwargs):
             seq_len=1,
             gemm_shapes=decode_gemm_shapes,
             kv_cache_tokens=0 if getattr(tc, "disable_kv_cache", False) else seq_len,
+            # Project 1 (AFD): attention/ffn keep only that GPU's share. Prefill stays one GPU.
+            afd_side=afd_side,
         )
         tc.pipeline_graph = decode_pipeline_graph
         _, decode_peak_gb = mem_estimator.simulate_peak(
@@ -1039,7 +1042,7 @@ def estimate_inference_memory(exp_hw_config, exp_model_config, **kwargs):
         capacity_gb = float(hardware_mem_bytes) / float(1024 ** 3)
         headroom_gb = capacity_gb - max_peak_gb
 
-    return {
+    summary = {
         "prefill_peak_gb": prefill_peak_gb,
         "decode_peak_gb": decode_peak_gb,
         "max_peak_gb": max_peak_gb,
@@ -1047,6 +1050,10 @@ def estimate_inference_memory(exp_hw_config, exp_model_config, **kwargs):
         "headroom_gb": headroom_gb,
         "output_dir": output_dir,
     }
+    if afd_side in ("attention", "ffn") and decode_len > 0:
+        summary["afd_side"] = afd_side
+        summary["afd_decode_peak_gb"] = decode_peak_gb
+    return summary
 
 
 def _test_mem_req_total(exp_hw_config, exp_model_config, **kwargs):

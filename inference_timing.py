@@ -55,6 +55,9 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
     def __init__(self, hw_config, model_config, mode, output_dir: Optional[str] = None):
         super().__init__(hw_config, model_config, mode, output_dir)
         self._raw_model_config = model_config
+        # Project 1 (AFD, P4): per-layer decode terms from the last
+        # _build_decode_transformer_results call, keyed "dense" / "moe". See afd_breakdown_line.
+        self.afd_breakdown: Dict[str, Dict[str, float]] = {}
 
     def _build_decode_transformer_results(
         self,
@@ -548,13 +551,35 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
         linear_softmax_forward = transformer_timings["linear_softmax"].total_forward_time()
         # Project 1 (AFD): project_param.afd_side = both | attention | ffn | no_overlap | overlap
         side = self.project_param.get("afd_side", "both")
+        attn_f = mha_forward + layernorm1_forward + layernorm1_reduction
+        ffn_f = mlp_forward + layernorm2_forward + layernorm2_reduction
+        bw = self.project_param.get("afd_link_bw_GBps", 100) * 1e9  # each direction (full duplex)
+        lat = self.project_param.get("afd_link_latency_us", 5) * 1e-6
+        # One-way transfer of the B x H hidden state (A -> F, or F -> A).
+        tc_data = batch_size * self.hidden_dim * self.precision.activations / bw
+        tc = lat + tc_data
+        # P4: every term of the split, per layer except h (per step). Seconds.
+        self.afd_breakdown["moe" if use_moe_layer else "dense"] = {
+            "B": float(batch_size),
+            "seq_len": float(total_seq_len),
+            "tA": attn_f,
+            "qkv": qkv_proj_forward,
+            "attn": attention_forward,
+            "out_proj": out_proj_forward,
+            "ln1": layernorm1_forward + layernorm1_reduction,
+            "tF": ffn_f,
+            "router": router_time_f,
+            "experts": ffn1_forward + act_f + ffn2_forward,
+            "dispatch": dispatch_fwd_time,
+            "combine": combine_fwd_time,
+            "ln2": layernorm2_forward + layernorm2_reduction,
+            "tc": tc,
+            "tc_lat": lat,
+            "tc_data": tc_data,
+            "h": linear_softmax_forward,
+            "ep": float(self._moe_routing_group()) if use_moe_layer else 1.0,
+        }
         if side != "both":
-            attn_f = mha_forward + layernorm1_forward + layernorm1_reduction
-            ffn_f = mlp_forward + layernorm2_forward + layernorm2_reduction
-            bw = self.project_param.get("afd_link_bw_GBps", 100) * 1e9  # each direction (full duplex)
-            lat = self.project_param.get("afd_link_latency_us", 5) * 1e-6
-            # One-way transfer of the B x H hidden state (A -> F, or F -> A).
-            tc = lat + batch_size * self.hidden_dim * self.precision.activations / bw
             transformer_forward = {
                 "attention": attn_f,
                 "ffn": ffn_f,
@@ -565,6 +590,10 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
             }[side]
             if side == "ffn":
                 linear_softmax_forward = 0.0  # output head lives on the attention GPU
+        # What this side's decode graph is built from: per layer, and per step for the head.
+        self.afd_breakdown["moe" if use_moe_layer else "dense"].update(
+            layer=transformer_forward, head=linear_softmax_forward
+        )
 
         node_breakdown = {
             "transformer_time_f": transformer_forward,
@@ -577,6 +606,44 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
 
         return transformer_timings, node_breakdown
 
+
+    # P4 line fields, in order (afd_breakdown keys). Times print in µs.
+    _AFD_LINE_FIELDS = (
+        "tA", "qkv", "attn", "out_proj", "ln1",
+        "tF", "router", "experts", "dispatch", "combine", "ln2",
+        "tc", "tc_lat", "tc_data", "h",
+    )
+
+    def afd_breakdown_line(self, step_id: int) -> Optional[str]:
+        """Project 1 (P4): the AFD split of the last decode step built, as parseable lines.
+
+        One line per layer kind present (Qwen3-30B-A3B has only MoE layers). ``*_us`` fields are
+        per layer, except ``h_us`` (the output head, once per step). ``tc`` is the one-way
+        transfer. ``tF = router + experts + dispatch + combine + ln2``, so a composition script can
+        swap the in-pool dispatch and combine for its own transfer model. ``step_ms`` rebuilds this
+        side's step from the layer counts, to check against the sampled step time. Printed only
+        when the model YAML has ``project_param.afd_side``, so other models' output is unchanged.
+        """
+        if "afd_side" not in self.project_param or not self.afd_breakdown:
+            return None
+        mask = list(getattr(self, "moe_layer_mask", []) or []) if self.use_moe else []
+        n_moe = sum(1 for is_moe in mask if is_moe)
+        counts = {"dense": int(self.num_layers) - n_moe, "moe": n_moe}
+        kinds = [k for k in ("dense", "moe") if counts[k] > 0 and k in self.afd_breakdown]
+        if not kinds:
+            return None
+        head = self.afd_breakdown[kinds[-1]]["head"]
+        step = sum(counts[k] * self.afd_breakdown[k]["layer"] for k in kinds) + head
+        side = self.project_param.get("afd_side", "both")
+        lines = []
+        for kind in kinds:
+            d = self.afd_breakdown[kind]
+            fields = " ".join(f"{key}_us={d[key] * 1e6:.3f}" for key in self._AFD_LINE_FIELDS)
+            lines.append(
+                f"[afd] step {step_id}: seq_len={int(d['seq_len'])} side={side} B={int(d['B'])} "
+                f"kind={kind} layers={counts[kind]} ep={int(d['ep'])} {fields} step_ms={step * 1e3:.4f}"
+            )
+        return "\n".join(lines)
 
     def prepare_decode_graphs(
         self,
@@ -955,6 +1022,8 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
                 seq_len=1,
                 gemm_shapes=decode_gemm_shapes,
                 kv_cache_tokens=self.seq_len,
+                # Project 1 (AFD): attention/ffn keep only that GPU's share. Prefill stays one GPU.
+                afd_side=self.project_param.get("afd_side"),
             )
             original_pipeline_graph = self.pipeline_graph
             try:
@@ -1000,6 +1069,24 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
                 )
             else:
                 info_lines.append(f"Remaining memory headroom: {mem_delta:.2f} GiB")
+            # Project 1 (AFD): the side's own decode peak, judged without the one-GPU prefill.
+            afd_side = self.project_param.get("afd_side")
+            self.afd_decode_peak_gb = None
+            if afd_side in ("attention", "ffn") and decode_len > 0:
+                self.afd_decode_peak_gb = decode_peak_gb
+                afd_delta = hardware_mem_gib - decode_peak_gb
+                if afd_delta < 0:
+                    afd_line = (
+                        f"[WARN] AFD {afd_side} GPU decode peak: {decode_peak_gb:.2f} GiB "
+                        f"(exceeds capacity by {abs(afd_delta):.2f} GiB)"
+                    )
+                else:
+                    afd_line = (
+                        f"AFD {afd_side} GPU decode peak: {decode_peak_gb:.2f} GiB "
+                        f"(headroom {afd_delta:.2f} GiB)"
+                    )
+                info_lines.append(afd_line)
+                print(afd_line)
             info_path = os.path.join(memory_dir, "memory_capacity_comparison.txt")
             with open(info_path, "w", encoding="utf-8") as info_file:
                 info_file.write("\n".join(info_lines) + "\n")

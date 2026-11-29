@@ -71,6 +71,31 @@ NON_TRANSFORMER_KINDS: FrozenSet[MemKind] = frozenset(
 )
 
 
+# Project 1 (AFD): which activation kinds live on each GPU. Matches the timing split in
+# inference_timing.py (_build_decode_transformer_results): attention = MHA + layernorm1,
+# FFN = MLP incl. router/dispatch/combine + layernorm2. Embedding and output head stay
+# on the attention GPU.
+AFD_ATTENTION_KINDS: FrozenSet[MemKind] = frozenset(
+    {
+        MemKind.LAYERNORM1,
+        MemKind.QKV_PROJ,
+        MemKind.ATTENTION,
+        MemKind.OUTPUT_PROJ,
+        MemKind.EMBEDDING,
+        MemKind.SOFTMAX,
+    }
+)
+AFD_FFN_KINDS: FrozenSet[MemKind] = frozenset(
+    {
+        MemKind.LAYERNORM2,
+        MemKind.MLP,
+        MemKind.ROUTER,
+        MemKind.MOE_DISPATCH,
+        MemKind.MOE_COMBINE,
+    }
+)
+
+
 class MemoryEstimator:
     """Build memory sizing inputs for graph-based peak memory simulation."""
 
@@ -86,9 +111,13 @@ class MemoryEstimator:
         gemm_shapes: Optional[Dict[str, Any]] = None,
         kv_cache_tokens: Optional[int] = None,
         zero3_ephemeral_peak_bytes: Optional[float] = None,
+        afd_side: Optional[str] = None,
     ) -> Dict[str, Any]:
+        """``afd_side`` (Project 1): "attention" or "ffn" keeps only what that GPU holds
+        (see docs/proposed_memory.md). Any other value leaves memory unchanged."""
         tc = self.time_calc
         precision = tc.precision
+        afd_split = afd_side in ("attention", "ffn")
 
         dp = max(1, int(getattr(tc, "dp", 1)))
         dp_layout = dp
@@ -194,6 +223,19 @@ class MemoryEstimator:
             embedding_static_bytes = 0.0
             lm_head_static_bytes = 0.0
 
+        if afd_split:
+            # Only MoE layers are split; a dense layer's FFN weights would land on the wrong GPU.
+            moe_mask = list(getattr(tc, "moe_layer_mask", []) or [])
+            if mode != "inference" or not use_moe or not moe_mask or not all(moe_mask):
+                raise NotImplementedError(
+                    f"afd_side={afd_side!r} memory split supports inference on models whose "
+                    "layers are all MoE (dense-layer split not implemented)."
+                )
+            if afd_side == "ffn":
+                # Embedding and output head live on the attention GPU.
+                embedding_static_bytes = 0.0
+                lm_head_static_bytes = 0.0
+
         if use_moe:
             moe_intermediate = int(getattr(tc, "moe_intermediate_size", tc.intermediate_size))
             (
@@ -280,6 +322,15 @@ class MemoryEstimator:
                 gradient_mem_layer_moe = 0.0
                 optimizer_mem_layer_moe = 0.0
             transformer_static_layer_moe = weight_memory_layer_moe + gradient_mem_layer_moe + optimizer_mem_layer_moe
+            if afd_split:
+                # Attention GPU: Q, K, V, O. FFN GPU: experts + router. Inference: no grads/optimizer.
+                side_params = (
+                    attention_params
+                    if afd_side == "attention"
+                    else expert_params_per_rank + router_params_per_rank
+                )
+                weight_memory_layer_moe = side_params * bytes_per_param_weight
+                transformer_static_layer_moe = weight_memory_layer_moe
         const_mem_offset_bytes = 0.0
         hw_config = getattr(tc, "hw_config", None)
         sw_config = getattr(hw_config, "sw_config", None) if hw_config is not None else None
@@ -623,6 +674,21 @@ class MemoryEstimator:
         persistent_bytes_by_kind = persistent_bytes_by_kind_dense
         transient_bytes_by_kind = transient_bytes_by_kind_dense
 
+        if afd_split:
+            # Drop the other side's activations. The dense and MoE dicts may be the same
+            # object, so zero each distinct dict once.
+            drop = AFD_FFN_KINDS if afd_side == "attention" else AFD_ATTENTION_KINDS
+            kind_maps = (
+                persistent_bytes_by_kind_dense,
+                persistent_bytes_by_kind_moe,
+                transient_bytes_by_kind_dense,
+                transient_bytes_by_kind_moe,
+            )
+            for kind_map in {id(m): m for m in kind_maps}.values():
+                for kind in drop:
+                    if kind in kind_map:
+                        kind_map[kind] = 0.0
+
         if mode != "training" and kv_cache_tokens:
             # KV cache stores K and V tensors with shape (kv_heads, head_dim, seq).
             # For GQA/MQA, kv_heads < num_heads, so we must use kv_heads directly
@@ -653,6 +719,8 @@ class MemoryEstimator:
                     * float(precision.kv_cache)
                     * 2.0
                 )
+        if afd_side == "ffn":
+            kv_cache_bytes_per_layer = 0.0  # the KV cache lives on the attention GPU
 
         param_gather_bytes = 0.0
         if mode == "training" and zero3_ephemeral_peak_bytes and dp > 1 and zero_stage >= 3:

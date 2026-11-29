@@ -270,6 +270,10 @@ class DecodeGraph(Graph):
                 f"[decode] sample step {step_id}: seq_len={total_seq_len}, "
                 f"time={result.total_time:.4f}s"
             )
+        afd_line = getattr(temp_time_calc, "afd_breakdown_line", None)  # Project 1 (P4)
+        afd_line = afd_line(step_id) if afd_line else None
+        if afd_line:
+            print(afd_line)
         return result.total_time, energy
 
     def _integrate_decode_samples(self, samples: List[DecodeSample]) -> float:

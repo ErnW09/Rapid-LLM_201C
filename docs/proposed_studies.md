@@ -65,12 +65,12 @@ Time per decode step:
 |---|---|---|
 | P1 | **Done (`f3149f2`).** Overlap uses one-way `tc` | Matches the slides. The number barely moves at B = 32, but it matters in the link sweep (C3). |
 | P2 | **Done (`f3149f2`).** `no_overlap` = original layer time + 2·`tc` | With a free link it is exactly `both` (verified), which passes the neutral check. |
-| P3 | Per-side memory and largest batch | Designed in [proposed_memory.md](proposed_memory.md). Every case study needs B_max. |
-| P4 | Print an AFD breakdown line | At each sampled decode step, print `tA`, `tF`, one-way `tc` and `h` (per layer). Then a script can compose C3 to C7 without re-running the simulator. |
+| P3 | **Done (2026-11-27, uncommitted).** Per-side memory and largest batch | Attention GPU 365 / 386, single GPU 109 / 115 (output 256 / 128). See [current_state.md](current_state.md). Every case study needs B_max. |
+| P4 | **Done (2026-11-28, uncommitted).** Print an AFD breakdown line | At each sampled decode step, print `tA`, `tF`, one-way `tc` and `h` (per layer), with tF split into router, experts, dispatch and combine. Then a script can compose C3 to C7 without re-running the simulator. Format: [current_state.md](current_state.md#afd-breakdown-line-p4-2026-11-28-uncommitted). |
 | P5 | Sweep driver `afd_sweep.py` | Already proposed in proposed_memory.md. Extend it to take a grid (model, hardware, B, S, O, `afd_side`, switches) and append one CSV row per run under `results/`. A run takes about 1.6 s, so grids of hundreds of runs are fine. |
 | P6 | **Done.** Realism switches `moe_single_launch` and `moe_active_experts`, off by default | (a) charge the kernel launch once per grouped expert GEMM instead of once per expert; (b) price only the experts that receive tokens, E·(1 − (1 − k/E)^B). Why and measured effects: [moe_realism_switches.md](moe_realism_switches.md). See V2. |
 | P7 | Last-token prefill logits (if approved) | Prefill builds logits for every prompt token: 0.58 GiB per sequence at S = 2048 and 9.27 GiB at S = 32K. That limits the prefill batch and breaks C7. Add a `project_param` switch, off by default. |
-| P8 | Tests | The neutral check (P2), attention + FFN = both, no-overlap − both = 2L·`tc`, and the memory checks listed in proposed_memory.md. |
+| P8 | **Done (2026-11-27, uncommitted).** Tests | `tests/test_afd_split.py`: the neutral check (P2), attention + FFN = both, no-overlap − both = 2·`tc` per layer, and the memory checks listed in proposed_memory.md. |
 
 ## Comparison rules (used throughout)
 
@@ -161,9 +161,29 @@ Defaults unless stated: Qwen3-30B-A3B, A100, S = 2048, O = 256, 100 GB/s, α = 5
   - Single GPU at B = 109: about 162 ms per step, or about 670 tok/s per GPU.
   - AFD pair at B = 365 with overlap: about 143 ms per step, or about 1,280 tok/s per GPU (≈ 1.9×).
   - AFD pair at B = 365 without overlap: about 193 ms per step, or about 950 tok/s per GPU (≈ 1.4×).
+  - *Measured with P4 (first decode step):*
+
+    | Setup | Step (ms) | tok/s per GPU |
+    |---|---|---|
+    | Single GPU, B = 109 | 164.0 | 665 |
+    | AFD pair, B = 365, overlap | 144.0 | 1,267 (1.9×) |
+    | AFD pair, B = 365, no overlap | 207.0 | 882 (1.3×) |
+
+    The no-overlap estimate was low because it used about 48 ms for attention at B = 365. The
+    simulator gives 61 ms.
 - **Hypothesis (realism on):** `tF` drops to about 30 ms. Attention, at about 6.7 ms + 0.114 ms per
   sequence, catches up with the FFN near B ≈ 200, well inside the attention GPU's limit. In the
   stock model that crossover would need B ≈ 1,200, which doesn't fit.
+  - *Measured with P4 (first decode step):*
+    - **FFN:** 29.3 ms at B = 32 and 33.7 ms at B = 365, with both realism switches on.
+      `moe_active_experts` reaches all 128 experts well before the crossover, so single launch alone
+      gives the same crossover.
+    - **Attention** is about 4.8 ms + 0.155 ms per sequence (4.9 ms at B = 1, 61.0 ms at B = 365).
+      The 0.114 slope was about the KV read alone; the simulator charges 1.5 to 1.6× that.
+    - **Crossover** (tA = tF per layer) is at B = 187, where tF is 33.5 ms. In the stock model it
+      would be at B ≈ 900: still out of reach, but not 1,200.
+    - **At B_max** attention takes 61.6 / 66.5 ms per step (first / last, with the head), against
+      33.7 ms for the FFN, so the FFN GPU is idle about half the time.
 
 ### C2: Context length (core)
 
@@ -182,6 +202,8 @@ Defaults unless stated: Qwen3-30B-A3B, A100, S = 2048, O = 256, 100 GB/s, α = 5
   The ratio stays at about 3.3× for every context, because it is set by the free memory: 77.15 GiB
   vs 23.13 GiB. What changes is time. At 32K, attention at B = 25 takes about 47 ms per step. In the
   realism model that is more than the FFN, so the FFN GPU sits mostly idle. That leads into C4.
+  - *Measured with P4:* attention at 32K and B = 25 takes 49.4 / 49.7 ms per step (first / last).
+    The FFN takes 27.3 ms with realism on, so the FFN GPU is idle about 45% of the time.
 - **Figures:** B_max vs S, and tok/s per GPU vs S, for both systems.
 
 ### C3: The link: latency or bandwidth? (core)
@@ -201,6 +223,11 @@ Defaults unless stated: Qwen3-30B-A3B, A100, S = 2048, O = 256, 100 GB/s, α = 5
   - Expected takeaway: link latency matters more than bandwidth, and only without overlap.
 
 ### C4: How many attention GPUs can one FFN GPU serve? (next)
+
+**Superseded by [proposed_ffn_parallelism.md](proposed_ffn_parallelism.md)** (2026-11-28). That
+plan generalizes C4 to m attention GPUs feeding a group of n FFN GPUs. C4 is its n = 1 slice and the
+pyramid is m = 1. Its first composed numbers put the best m : 1 near 4 : 1, at about 1.6× the
+tok/s per GPU of the pair. The text below is kept for reference.
 
 - **Question:** MegaScale-Infer's sizing question. The FFN cost hardly changes with batch, so one
   FFN GPU should be able to serve several attention GPUs.
@@ -285,7 +312,7 @@ Defaults unless stated: Qwen3-30B-A3B, A100, S = 2048, O = 256, 100 GB/s, α = 5
 |---|---|---|
 | Must | P1–P5, P8, R, V1 | Required evaluation, correct formulas, reproducible runs |
 | Core | V2 (+ P6), C1, C2, C3 | Validation and the main story. C2 and C3 need no new simulator code. |
-| Next | C4, C5, C6 | Reuse P4 and the composition script |
+| Next | C4 (now m:n, [proposed_ffn_parallelism.md](proposed_ffn_parallelism.md)), C5, C6 | Reuse P4 and the composition script |
 | Capstone | C7 (+ P7) | Needs the throughput model and the prefill/decode handoff |
 | Stretch | C8 | Needs the dense memory split |
 
@@ -318,7 +345,8 @@ Suggested order:
 
 | File | Change | For |
 |---|---|---|
-| `inference_timing.py` | One-way `tc` in overlap, exact `no_overlap`, AFD breakdown print, P6/P7 switches | P1, P2, P4, P6, P7 |
+| `inference_timing.py` | One-way `tc` in overlap, exact `no_overlap`, AFD breakdown terms, P6/P7 switches | P1, P2, P4, P6, P7 |
+| `simulate_inference_graph.py` | Print the AFD breakdown line after each sampled decode step | P4 |
 | `train_timing.py` | Grouped-launch and active-expert switches in the MoE expert pricing | P6 |
 | `memory_estimation.py` | Per-side memory (from proposed_memory.md); later, dense split | P3, C8 |
 | `afd_sweep.py` (new) | Grid runner, writes CSV rows | P5 |

@@ -1,7 +1,9 @@
 # Proposal: per-side memory and largest batch (Project 1, AFD)
 
-**Status:** proposal, not implemented (2026-11-25, branch `proj_imp` at `183b404`). See
-[current_state.md](current_state.md) for the rest of the project.
+**Status:** implemented as designed on 2026-11-27 (uncommitted on `proj_imp`). The B = 32 peaks and
+the largest batches match the hand estimates below. Results are in
+[current_state.md](current_state.md#per-side-memory-and-largest-batch-2026-11-27-uncommitted).
+`afd_sweep.py` (section 3) is not written yet.
 
 ## Goal
 
