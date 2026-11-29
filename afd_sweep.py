@@ -206,7 +206,7 @@ def breakdown(setup: Setup, batch: int, step: str = "first", context: Optional[i
     tc = _timing(setup)
     ctx = int(context if context is not None else context_for(setup, step))
     use_moe = bool(tc.use_moe and any(getattr(tc, "moe_layer_mask", []) or []))
-    tc._build_decode_transformer_results(
+    timings, _ = tc._build_decode_transformer_results(
         batch_size=int(batch),
         total_seq_len=ctx,
         use_moe_layer=use_moe,
@@ -217,6 +217,11 @@ def breakdown(setup: Setup, batch: int, step: str = "first", context: Optional[i
     d["layers"] = float(tc.num_layers)
     d["context"] = float(ctx)
     d["step_s"] = d["layers"] * d["layer"] + d["head"]
+    # Communication time of each operation (TP reductions, MoE dispatch/combine), per layer.
+    for name, op in timings.items():
+        fwd = getattr(op, "forward", None)
+        if fwd is not None and getattr(fwd, "comm_time", 0.0):
+            d[f"comm_{name}"] = float(fwd.comm_time)
     return d
 
 
