@@ -1,0 +1,8 @@
+git_commit,check,value,instructor
+44fbca8,"transfer latency per step, B=32 (us)",480,480
+44fbca8,"transfer data per step, B=32 (us)",125.82912,
+44fbca8,"transfer latency per step, B=64 (us)",480,480
+44fbca8,"transfer data per step, B=64 (us)",251.65824,252
+44fbca8,single GPU weights (GB),61.0638234,61
+44fbca8,attention GPU weights (GB),3.05659904,3
+44fbca8,FFN GPU weights (GB),58.0072243,58
