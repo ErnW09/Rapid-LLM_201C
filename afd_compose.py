@@ -445,8 +445,40 @@ def study_c6(out: Path = sw.RESULTS / "c6") -> Path:
 
 
 # ---------------------------------------------------------------------------- C7 pools of 8 GPUs
+#
+# TTFT follows the simulator (inference_timing.calc_total_inference_time, and R1): prefill emits no
+# token, and the first token comes out of the first decode step the request takes part in. It is
+# counted from the moment the request is admitted into a batch; there is no queueing before that.
+#
+# * Pool (prefill GPUs + decode units): T_prefill(own prefill batch) + KV wait + one decode step.
+#   The B_P prompts of a prefill batch finish together, and their KV leaves over the prefill GPU's
+#   link one request after another, so request i lands i * h after the prefill (h = alpha + S * KV
+#   bytes per token / bw). The mean wait is (B_P + 1) / 2 * h; the last request waits B_P * h. The
+#   decode unit is modeled always full (decode rate = units * B_D / (O * step)), i.e. it admits a
+#   request as soon as its KV lands (continuous admission). The request then joins a running batch
+#   at mixed contexts, so its first step takes the average step. The wait for the running step to
+#   end (at most one step) is not modeled.
+# * Unified (static batches): a GPU prefills its decode batch B in ceil(B / B_P) chunks, then
+#   decodes all of it together, so every request's first token is the batch's decode step 0:
+#   ceil(B / B_P) * T_prefill + step 0. Mean and worst case are the same.
+#
+# So the two TTFTs differ in batching policy as well as in placement: continuous admission in the
+# pools, static batches on the unified GPUs, as in their throughput formulas.
 
 KV_HANDOFF_SETUPS = ("2P+6D", "2P+3A+3F")
+
+
+def pool_ttft(t_prefill: float, p_batch: int, handoff: float, step_s: float) -> Dict[str, float]:
+    """TTFT of a pool system (see the note above): mean over the prefill batch, and the last request."""
+    kv_wait = 0.5 * (p_batch + 1) * handoff
+    return {"ttft_s": t_prefill + kv_wait + step_s, "ttft_max_s": t_prefill + p_batch * handoff + step_s,
+            "kv_wait_s": kv_wait, "first_step_ms": step_s * 1e3}
+
+
+def unified_ttft(t_fill: float, step0_s: float) -> Dict[str, float]:
+    """TTFT of a unified GPU with static batches (see the note above): every request waits for the fill."""
+    return {"ttft_s": t_fill + step0_s, "ttft_max_s": t_fill + step0_s, "kv_wait_s": 0.0,
+            "first_step_ms": step0_s * 1e3}
 
 
 def kv_bytes_per_token(base: sw.Setup) -> float:
@@ -509,7 +541,7 @@ def _decode_units(base: sw.Setup, gpus: int, overlap: bool) -> List[Tuple[str, i
 
 def pool_system(base: sw.Setup, prompt: int, output: int, prefill_gpus: int, unit: Tuple[str, int, int, Point],
                 p_batch: int, t_prefill: float, kv_link: Tuple[float, float]) -> Dict[str, object]:
-    """Disaggregated prefill pool + decode units. Steady state, no queueing."""
+    """Disaggregated prefill pool + decode units. Steady state, no queueing, decode units always full."""
     name, size, units, p = unit
     prefill_rate = prefill_gpus * p_batch / t_prefill
     decode_rate = units * p.batch_total / (output * p.avg_s)
@@ -521,7 +553,7 @@ def pool_system(base: sw.Setup, prompt: int, output: int, prefill_gpus: int, uni
             "gpus_used": gpus, "prefill_batch": p_batch, "prefill_s": t_prefill, "decode_batch_per_unit": p.batch_total,
             "decode_step_ms": p.avg_s * 1e3, "prefill_req_s": prefill_rate, "decode_req_s": decode_rate,
             "req_s": req, "tok_s": output * req, "tok_s_per_gpu": output * req / 8.0,
-            "ttft_s": t_prefill + handoff, "kv_handoff_s": handoff, "ms_per_token": p.avg_s * 1e3}
+            **pool_ttft(t_prefill, p_batch, handoff, p.avg_s), "kv_handoff_s": handoff, "ms_per_token": p.avg_s * 1e3}
 
 
 def unified_system(base: sw.Setup, prompt: int, output: int, unit: str, p_batch: int, t_prefill: float) -> Dict[str, object]:
@@ -538,7 +570,7 @@ def unified_system(base: sw.Setup, prompt: int, output: int, unit: str, p_batch:
     return {"prefill_gpus": 0, "decode_unit": unit, "units": units, "decode_gpus": 8, "gpus_used": 8,
             "prefill_batch": p_batch, "prefill_s": t_prefill, "decode_batch_per_unit": b, "decode_step_ms": p.avg_s * 1e3,
             "prefill_req_s": "", "decode_req_s": "", "req_s": req, "tok_s": output * req, "tok_s_per_gpu": output * req / 8.0,
-            "ttft_s": t_fill, "kv_handoff_s": 0.0, "ms_per_token": p.avg_s * 1e3}
+            **unified_ttft(t_fill, p.first_s), "kv_handoff_s": 0.0, "ms_per_token": p.avg_s * 1e3}
 
 
 def study_c7(out: Path = sw.RESULTS / "c7") -> Path:

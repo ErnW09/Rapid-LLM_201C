@@ -3,6 +3,8 @@
 See docs/proposed_ffn_parallelism.md ("Tests") and decision 9 in docs/proposed_studies.md.
 """
 
+import math
+
 import numpy as np
 import pytest
 
@@ -106,3 +108,41 @@ def test_dp_ep_runs_attention_on_half_the_sequences():
     F = ac.terms(REAL.with_(side="ffn", moe_dp=2), 64, "first")
     assert p.parts["tA_us"] == pytest.approx((A32["tA"] + F["router"]) * 1e6, rel=1e-12)
     assert p.gpus == 2 and p.batch_total == 64
+
+
+# ---------------------------------------------------------------------------- C7 TTFT (decision 14)
+
+def _point(first_s, last_s, batch=100):
+    return ac.Point("single", "test", 1, batch, first_s, last_s, {})
+
+
+def test_pool_ttft_waits_for_the_prefill_the_kv_of_the_batch_and_one_average_step():
+    p = _point(0.050, 0.070)
+    link = (25e9, 20e-6)
+    prompt, p_batch, t_prefill = 1024, 48, 1.5
+    r = ac.pool_system(REAL, prompt, 32, 2, ("single", 1, 6, p), p_batch, t_prefill, link)
+    h = 20e-6 + prompt * ac.kv_bytes_per_token(REAL) / 25e9
+    assert r["kv_handoff_s"] == pytest.approx(h, rel=1e-12)
+    # Request i of the prefill batch gets its KV i * h after the prefill; the mean is (B_P + 1) / 2 * h.
+    assert r["kv_wait_s"] == pytest.approx(np.mean([i * h for i in range(1, p_batch + 1)]), rel=1e-12)
+    assert r["ttft_s"] == pytest.approx(t_prefill + r["kv_wait_s"] + p.avg_s, rel=1e-12)
+    assert r["ttft_max_s"] == pytest.approx(t_prefill + p_batch * h + p.avg_s, rel=1e-12)
+    assert r["first_step_ms"] == pytest.approx(60.0, rel=1e-12)
+
+
+def test_unified_ttft_waits_for_the_whole_static_batch_then_decode_step_0():
+    base = REAL.with_(prompt=1024, output=32)
+    lim = ac.design_bmax(base)["single"]
+    p_batch, t_prefill = 48, 1.5
+    r = ac.unified_system(base, 1024, 32, "single", p_batch, t_prefill)
+    step0 = ac.single_gpu(base, lim).first_s
+    assert r["ttft_s"] == pytest.approx(math.ceil(lim / p_batch) * t_prefill + step0, rel=1e-12)
+    assert r["ttft_max_s"] == r["ttft_s"]
+    assert r["kv_wait_s"] == 0.0
+
+
+def test_pool_and_unified_ttft_agree_when_they_should():
+    # One prefill chunk, a free link, and a step that doesn't grow with context: same TTFT.
+    pool = ac.pool_ttft(1.5, 48, 0.0, 0.06)
+    unified = ac.unified_ttft(1.5, 0.06)
+    assert pool["ttft_s"] == unified["ttft_s"] == pool["ttft_max_s"]

@@ -324,6 +324,7 @@ _RE = {
     "afd": re.compile(r"^\[afd\] step (\d+): (.*)$"),
     "afd_peak": re.compile(r"AFD (\w+) GPU decode peak: ([0-9.]+) GiB"),
     "warn_peak": re.compile(r"\[WARN\] Peak memory exceeds capacity by ([0-9.]+) GiB"),
+    "ttft": re.compile(r"LLM time to first token: ([0-9.eE+-]+)s"),
 }
 
 
@@ -356,6 +357,10 @@ def parse_run_output(text: str) -> Dict[str, object]:
         m = _RE["warn_peak"].search(line)
         if m:
             out["over_capacity_gib"] = float(m.group(1))
+            continue
+        m = _RE["ttft"].search(line)
+        if m:
+            out["sim_ttft_s"] = float(m.group(1))
     return out
 
 
@@ -454,6 +459,45 @@ def _fmt(v):
 
 # ---------------------------------------------------------------------------- studies
 
+def r1_row(setup: Setup, batch: int, res: Dict[str, object]) -> Dict[str, object]:
+    """One R1 row from a parsed full run.
+
+    TTFT follows the simulator (``calc_total_inference_time`` in inference_timing.py): prefill emits
+    no token, so the first token comes out of decode step 0, and TTFT = prefill + step 0. The O
+    decode steps make the O output tokens; ms per token is decode time / O (every step, step 0
+    included), which is also what tok/s is built from.
+    """
+    steps = res["steps"]
+    first = steps[min(steps)]["time_s"]
+    last = steps[max(steps)]["time_s"]
+    # The [afd] lines carry the same step times with more digits (ms, 4 decimals).
+    if res["afd"]:
+        first = float(res["afd"][min(res["afd"])]["step_ms"]) / 1e3
+        last = float(res["afd"][max(res["afd"])]["step_ms"]) / 1e3
+    avg = res["decode_s"] / setup.output
+    gpus = 1 if setup.side in ("both", "attention", "ffn") else 2
+    ttft = res["prefill_s"] + first
+    # run_perf.py prints the same TTFT, rounded to 10 ms.
+    if "sim_ttft_s" in res and abs(ttft - res["sim_ttft_s"]) > 0.0051:
+        raise RuntimeError(f"TTFT {ttft:.4f} s disagrees with run_perf's {res['sim_ttft_s']} s for {setup}")
+    return {
+        **setup.record(),
+        "batch": batch,
+        "step_first_ms": first * 1e3,
+        "step_last_ms": last * 1e3,
+        "step_avg_ms": avg * 1e3,
+        "decode_s": res["decode_s"],
+        "prefill_s": res["prefill_s"],
+        "total_s": res["total_s"],
+        "tok_per_s": batch / avg,
+        "gpus": gpus,
+        "tok_per_s_per_gpu": batch / avg / gpus,
+        "ttft_s": ttft,
+        "over_capacity_gib": res.get("over_capacity_gib", 0.0),
+        "afd_side_decode_peak_gib": res.get("afd_side_peak_gib", ""),
+    }
+
+
 def study_r(workers: int = 6) -> Dict[str, Path]:
     """Required evaluation (R): 2 outputs x 5 modes, full runs, plus per-layer terms and memory."""
     base = Setup()
@@ -461,32 +505,7 @@ def study_r(workers: int = 6) -> Dict[str, Path]:
     runs = full_runs(jobs, workers=workers)
     run_rows, layer_rows = [], []
     for setup, batch, res in runs:
-        steps = res["steps"]
-        first = steps[min(steps)]["time_s"]
-        last = steps[max(steps)]["time_s"]
-        # The [afd] lines carry the same step times with more digits (ms, 4 decimals).
-        if res["afd"]:
-            first = float(res["afd"][min(res["afd"])]["step_ms"]) / 1e3
-            last = float(res["afd"][max(res["afd"])]["step_ms"]) / 1e3
-        avg = res["decode_s"] / setup.output
-        gpus = 1 if setup.side in ("both", "attention", "ffn") else 2
-        row = {
-            **setup.record(),
-            "batch": batch,
-            "step_first_ms": first * 1e3,
-            "step_last_ms": last * 1e3,
-            "step_avg_ms": avg * 1e3,
-            "decode_s": res["decode_s"],
-            "prefill_s": res["prefill_s"],
-            "total_s": res["total_s"],
-            "tok_per_s": batch / avg,
-            "gpus": gpus,
-            "tok_per_s_per_gpu": batch / avg / gpus,
-            "ttft_s": res["prefill_s"],
-            "over_capacity_gib": res.get("over_capacity_gib", 0.0),
-            "afd_side_decode_peak_gib": res.get("afd_side_peak_gib", ""),
-        }
-        run_rows.append(row)
+        run_rows.append(r1_row(setup, batch, res))
         for step_id, fields in sorted(res["afd"].items()):
             layer_rows.append({**setup.record(), "batch": batch, "step_id": step_id,
                                **{k: _num(v) for k, v in fields.items()}})
@@ -528,7 +547,9 @@ def r_tables(out: Path = RESULTS / "r") -> str:
             lines.append(
                 f"| {names[side]} | {r.output} | {r.step_first_ms:.1f} / {r.step_last_ms:.1f} / {r.step_avg_ms:.1f} "
                 f"| {r.decode_s:.2f} | {r.tok_per_s:.0f} | {r.tok_per_s_per_gpu:.0f} | {r.ttft_s:.2f} |")
-    lines += ["", "**R2: per-layer terms, O = 256 (µs per layer; h in ms per step).** The terms are the same "
+    lines += ["", "TTFT = prefill + the first decode step, as `run_perf.py` prints it (the simulator's prefill "
+              "emits no token). Prefill runs on one GPU in every mode, so only the first step differs.",
+              "", "**R2: per-layer terms, O = 256 (µs per layer; h in ms per step).** The terms are the same "
               "in every side's run; shown from the `both` run.", "",
               "| Decode step | tA (qkv / attn / out_proj / ln1) | tF (router / experts / dispatch + combine / ln2) "
               "| tc (latency + data) | h (ms) |",

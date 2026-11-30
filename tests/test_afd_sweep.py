@@ -84,6 +84,7 @@ CANNED = """
 [prefill] time: 2.5209s, [decode] time: 39.0769s, [total] time: 41.5978s
   => effective total GPUs = 1
 [WARN] Peak memory exceeds capacity by 1.42 GiB. Please change parallelism settings for realistic results.
+LLM time to first token: 2.67s
 """
 
 
@@ -95,6 +96,20 @@ def test_parse_run_output():
     assert p["gpus"] == 1
     assert p["over_capacity_gib"] == 1.42
     assert p["afd"][255]["step_ms"] == "152.8333"
+    assert p["sim_ttft_s"] == 2.67
+
+
+def test_r1_ttft_is_the_simulators_prefill_plus_first_decode_step():
+    # inference_timing.calc_total_inference_time: TTFT = prefill + decode step 0.
+    row = sw.r1_row(sw.Setup(), 32, sw.parse_run_output(CANNED))
+    assert row["ttft_s"] == pytest.approx(2.5209 + 0.1524110, rel=1e-12)
+    assert row["step_avg_ms"] == pytest.approx(39.0769 / 256 * 1e3, rel=1e-12)
+
+
+def test_r1_row_refuses_a_ttft_that_disagrees_with_run_perf():
+    res = sw.parse_run_output(CANNED.replace("first token: 2.67s", "first token: 2.52s"))
+    with pytest.raises(RuntimeError, match="TTFT"):
+        sw.r1_row(sw.Setup(), 32, res)
 
 
 def test_regenerated_results_do_not_mark_the_code_dirty():
