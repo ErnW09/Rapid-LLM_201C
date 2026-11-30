@@ -184,6 +184,16 @@ the FFN time. C1's hand estimate of about 48 ms at B = 365 was low.
   effects: [moe_realism_switches.md](moe_realism_switches.md). Tests:
   `tests/test_afd_moe_switches.py`. With both on at B = 32: one GPU 39.2 ms per step, FFN side
   29.3 ms, attention side 9.9 ms, overlap 29.6 ms.
+- **TTFT is the simulator's everywhere (2026-11-30, decision 14 in proposed_studies.md).**
+  - **The convention:** `calc_total_inference_time` (inference_timing.py) prices TTFT as prefill +
+    decode step 0. Prefill emits no token; the O decode steps make the O tokens.
+  - **R1** (`afd_sweep.r1_row`) now uses prefill + step 0, checked against the TTFT that
+    `run_perf.py` prints. Before, it was prefill only: 2.52 s, against 2.67 s now.
+  - **C7** (`afd_compose.pool_ttft` / `unified_ttft`):
+    - Pools: prefill + mean KV wait over the prefill batch + one average step.
+    - Unified: ⌈B / B_P⌉ · prefill + step 0.
+  - **Throughput and ms per token are unchanged.** Every other CSV column regenerated
+    identically.
 
 ## Things to know when interpreting results
 
@@ -218,7 +228,8 @@ the FFN time. C1's hand estimate of about 48 ms at B = 365 was low.
 ## Left to do
 
 Everything in the plan is done on branch `straight_shot` (2026-11-29). The results and the story are
-in [summary.md](summary.md); the CSVs are under `results/`.
+in [summary.md](summary.md); the CSVs are under `results/`. On 2026-11-30 the TTFT definitions were
+unified (decision 14), and every study was regenerated.
 
 ### Required by PROJECTS.md
 

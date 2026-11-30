@@ -49,6 +49,9 @@ know how a group of FFN GPUs per attention GPU (a "pyramid", or m:n in general) 
 - **Largest batch at O = 256:** 109 on one GPU; 365 on the attention GPU (3.3×); about 486,000 on the
   FFN GPU.
 - **Transfer:** tc = 6.3 µs per layer against tF = 2,970 µs, so it barely matters at B = 32.
+- **TTFT:** 2.67 s on one GPU and with AFD without overlap, 2.66 s with overlap. It is prefill
+  (2.52 s, one GPU in every mode) plus the first decode step, as `run_perf.py` prints it. The
+  simulator's prefill emits no token; the O decode steps make the O output tokens.
 - **Prefill memory:** the one-GPU prefill peak (81.42 GiB) is over the card. 18.55 GiB of it is
   logits for every prompt token, which real engines don't keep.
 - Full tables R1–R3: `python afd_sweep.py r_tables`.
@@ -140,8 +143,10 @@ TP2 and DP attention + EP2 stay ahead at every context.
 
 ### 8. With eight GPUs, prefill is the limit, not the decode design (C7)
 
-Steady state, static batches, realism on. The grid is S = 1K / 32K, O = 32 / 128, link 25 / 400 GB/s
-and 1 / 20 µs. Values are system tok/s per GPU:
+Steady state, no queueing, realism on. The unified GPUs run static batches: each prefills its decode
+batch in chunks, then decodes it. The decode pools are modeled always full, admitting a request as
+soon as its KV lands. The grid is S = 1K / 32K, O = 32 / 128, link 25 / 400 GB/s and 1 / 20 µs.
+Values are system tok/s per GPU:
 
 | S, O | 8 single (unified) | 2 prefill + 6 decode | 2 prefill + 3 AFD pairs (overlap) | Best split found |
 |---|---|---|---|---|
@@ -153,10 +158,26 @@ and 1 / 20 µs. Values are system tok/s per GPU:
 - **Prefill is the bottleneck.** The named disaggregated setups starve their decode pools (2 prefill
   GPUs make 61 requests/s at 1K, while 6 decode GPUs could take 711). The best split puts 5–7 of the
   8 GPUs on prefill.
-- **The link changes nothing in throughput.** It only adds the KV handoff to TTFT: 96 MiB per
-  request at 1K, 3 GiB at 32K (129 ms at 25 GB/s).
-- **Unified wins on raw tok/s at short outputs, disaggregation wins on TTFT.** Unified static
-  batches pay for it in TTFT: 7.9 s at 1K, against 1.6 s for disaggregated prefill.
+- **The link changes nothing in throughput.** It only adds the KV handoff to TTFT. The handoff is
+  96 MiB per request at 1K and 3 GiB at 32K. A prefill batch's requests send their KV over one link,
+  one after another, so the mean wait at 25 GB/s is 99 ms at 1K (48 prompts per prefill batch; the
+  last request waits 194 ms) and 129 ms at 32K (one prompt). At 400 GB/s it is 6–8 ms.
+- **Unified wins on raw tok/s at short outputs; the pools win on TTFT, partly by construction.**
+  - **TTFT**, mean, at 25 GB/s and 20 µs; O = 128 is within 6 ms of these:
+
+    | S (O = 32) | 8 single (unified) | 2 prefill + 6 decode | 2 prefill + 3 AFD pairs, overlap / no overlap |
+    |---|---|---|---|
+    | 1K | 7.92 s | 1.73 s | 1.76 / 1.81 s |
+    | 32K | 44.1 s | 6.46 s | 6.47 / 6.50 s |
+
+  - **The unified number:** a static batch waits for its whole decode batch to be prefilled (5
+    chunks of 48 at 1K) before its first decode step. 4 × TP2 waits 54–58 s at 1K.
+  - **The pool numbers:** one prefill batch, plus the KV wait, plus one decode step.
+  - **The gap is partly batching policy, not only placement.** The pools admit requests
+    continuously while unified batches are static, the same assumption as in their throughput
+    formulas.
+  - **AFD's slower decode step** adds 23 ms (overlap) to 71 ms (no overlap) over 2 prefill + 6
+    decode at 1K.
 - **AFD helps only where decode matters** (1K, O = 128), and only with overlap.
 
 ### 9. AFD is an MoE technique (C8, dense Llama-3.1-8B)
@@ -192,8 +213,12 @@ against real engines at production scale, which we don't model.
   step. It affects only points with 2,048 or more tokens pooled into one FFN group, which are flagged.
 - **Perfect overlap is a bound.** Micro-batching (C5) is the realistic version. None of the baseline
   designs is given overlap.
-- **No queueing, no continuous batching,** static batches in C7, and uniform routing (with a Monte
-  Carlo straggler bound for n > 1).
+- **No queueing, and uniform routing** (with a Monte Carlo straggler bound for n > 1).
+- **C7 batching:** static batches on the unified GPUs, always-full decode pools (continuous
+  admission) in the disaggregated setups.
+- **TTFT:** follows the simulator, as prefill + the first decode step (decision 14). Two things are
+  not modeled: the KV transfer is never streamed during prefill, and the decode pools never wait
+  for a step boundary.
 - **The required run keeps stock behavior.** P7 (last-token prefill logits) and changing the
   committed YAML's batch are deferred.
 

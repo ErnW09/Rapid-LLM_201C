@@ -104,6 +104,8 @@ proposed_memory.md.
 | AFD, no overlap | 128, 256 | | | | | |
 | AFD, overlap | 128, 256 | | | | | |
 
+TTFT is prefill + the first decode step, as `run_perf.py` prints it (decision 14).
+
 **Table R2: per-layer breakdown.** `tA`, `tF`, `tc` (latency part and data part) and `h`. Also how
 much of `tF` is kernel launches (9 µs × 128 experts × 2 GEMMs).
 
@@ -286,11 +288,19 @@ tok/s per GPU of the pair. The text below is kept for reference.
   - Prefill pool: requests/s = n_P · B_P / T_prefill(B_P, S).
   - Decode pool: requests/s = (number of decode units) · B_D / (O · step time).
   - System: tok/s = O · min(prefill rate, decode rate).
-  - Unified, with static batches: requests/s = 8 · B / (T_prefill + O · step time).
-  - TTFT = T_prefill plus the KV handoff from prefill to attention: L·S·2 KiB per request, which is
-    96 MiB at 1K and 3 GiB at 32K. At 25 GB/s that is 4 ms and 129 ms per request.
-  - Assumptions to state: no queueing, no continuous batching, and the prefill GPUs hold the full
-    model.
+  - Unified, with static batches: requests/s = 8 · B / (⌈B / B_P⌉ · T_prefill(B_P) + O · step time).
+    Each GPU prefills its decode batch in chunks of B_P, then decodes it.
+  - TTFT (decision 14) follows the simulator: prefill emits no token, so the first token comes out
+    of the first decode step. It is counted from admission into a batch, with no queueing before it.
+    - Pools: T_prefill + mean KV wait + one average decode step. The KV handoff is L·S·2 KiB per
+      request: 96 MiB at 1K and 3 GiB at 32K, or 4 ms and 129 ms at 25 GB/s. A prefill batch's
+      B_P requests leave over one link in turn, so the mean wait is (B_P + 1) / 2 handoffs.
+    - Unified: ⌈B / B_P⌉ · T_prefill + decode step 0. Every request waits for the whole static
+      batch.
+  - Assumptions to state: no queueing; the prefill GPUs hold the full model. The decode pools are
+    always full, so they admit requests as soon as the KV lands (continuous admission). The unified
+    GPUs run static batches. The two TTFTs therefore differ in batching policy, not only in
+    placement.
 - **Depends on:** P3, P4, P7 (without P7, the 32K prefill batch is 1), and C4.
 
 ### C8: Other models (stretch)
@@ -395,6 +405,21 @@ Suggested order:
     only.
 13. **Report.** **Decided:** no full report. Write a brief `docs/summary.md` covering the goal, how
     it was built, and the headline results.
+14. **TTFT definition.** **Decided (2026-11-30): the simulator's, everywhere.**
+    - Before this, the definitions disagreed:
+      - `run_perf.py`: prefill + decode step 0.
+      - R1: prefill only.
+      - C7 pools: prefill + one request's KV handoff.
+      - C7 unified: batch fill time.
+    - Now:
+      - **The simulator's convention:** prefill emits no token; the O decode steps make the O
+        output tokens.
+      - **TTFT:** counted from admission into a batch, until the first decode step the request
+        takes part in.
+      - **R1:** prefill + step 0. It is checked against the TTFT that `run_perf.py` prints.
+      - **C7 pools:** prefill + mean KV wait over the prefill batch + one average step.
+      - **C7 unified:** ⌈B / B_P⌉ · T_prefill + step 0.
+    - ms per token stays decode time / O, step 0 included, since tok/s is built from it.
 
 ## Files this plan adds or touches
 
