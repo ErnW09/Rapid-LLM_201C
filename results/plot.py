@@ -110,7 +110,7 @@ def fig_c1():
     ax.set_xlim(0.7, 2048)
     ax.set_xlabel("batch size (sequences per design: one GPU, or the 2-GPU group)")
     ax.set_ylabel("TPOT, ms per token (average decode step)")
-    ax.set_title("C1: Qwen3-30B-A3B, S=2048, realism on", color=INK, loc="left")
+    ax.set_title("Max Batch", color=INK, loc="left")
     ax.legend(fontsize=7, loc="upper left")
     _save(fig, "c1_frontier.png")
 
