@@ -11,10 +11,12 @@ and draws every figure in the presentation.
 
 ## 2. Setup
 
-From the repository root:
+The project is on the `straight_shot` branch (the default branch, `main`, does not have it):
 
 ```bash
-python -m venv .venv
+git clone -b straight_shot https://github.com/ErnW09/Rapid-LLM_201C.git
+cd Rapid-LLM_201C
+python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt matplotlib pytest
 ```

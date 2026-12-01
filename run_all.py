@@ -1,6 +1,6 @@
 """Project 1 (AFD): rebuild every result with one command.
 
-    python run_all.py                 # everything: R, V1, V2, C1-C10, then the figures (about 10 min)
+    python run_all.py                 # everything: R, V1, V2, C1-C10, then the figures (about 15 min)
     python run_all.py --list          # the steps, in order
     python run_all.py --only c7 c9    # just these steps
     python run_all.py --skip r plots  # everything except these
