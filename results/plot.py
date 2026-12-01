@@ -885,7 +885,10 @@ def _pair_figure(metric, ylabel, name, title, links=PAIR_LINKS):
                 ys.append(float(dd[key].iloc[0]))
             axes[2].plot(range(len(links)), ys, style, color=color, marker=marker, markersize=4, label=label)
         axes[0].set_xscale("log", base=2)
-        bt = sorted(f[(f.prompt == pb["prompt"]) & (f.output == pb["output"])].batch.unique())
+        gb = f[(f.prompt == pb["prompt"]) & (f.output == pb["output"])]
+        limits = {int(gb.b_max_single_gpu.iloc[0]), int(gb.b_max_attention_gpu.iloc[0])}
+        # Keep both designs' limits; drop grid batches too close to one to read (115 vs 128 at 2K).
+        bt = sorted(limits | {int(b) for b in gb.batch.unique() if all(max(b, l) / min(b, l) >= 1.6 for l in limits)})
         axes[0].set_xticks(bt, [str(b) for b in bt], fontsize=9)
         axes[0].xaxis.set_minor_formatter(matplotlib.ticker.NullFormatter())
         axes[0].set_xlabel(f"batch (prompt {pb['prompt'] // 1024}K; AFD up to the attention GPU's limit)")

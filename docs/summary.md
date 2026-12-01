@@ -330,6 +330,17 @@ Realism on, prompt 2K, output 128, 100 GB/s / 5 µs:
   overlap the step is the slower of attention and FFN: FFN-bound and flat (29.6 ms) from 1K to 8K at
   batch 32, attention-bound past that. The link moves only the no-overlap line (39.4–41.7 ms).
 - One GPU stops at its memory limit (115 sequences at 2K); the pair continues to 386.
+- **What "perfect overlap" assumes** (it is the course's bound, max(tA, tF, tc) per layer):
+  - **Enough independent micro-batches.** At batch 1 there are none (one token per step), so the
+    6.5 ms point is not reachable; the achievable value there is the no-overlap 11.9 ms.
+  - **A full-duplex link.** Each direction is its own stage, so A→F of one micro-batch and F→A of
+    another run at once and only one tc counts per layer. At 0.1 GB/s and batch 32 that gives
+    48 × 1.33 ms = 64 ms, against 128 ms of transfer in the no-overlap step (2 × tc). A shared
+    (half-duplex) link gives 128 ms; the realistic 2-micro-batch model (C5) gives 95 ms.
+  - **No pipeline fill, drain or synchronization.** The 2-micro-batch model includes the fill (one
+    micro-batch's full path) and re-reads the expert weights per micro-batch; it is slower than no
+    overlap at small batch (45.5 against 39.8 ms at batch 32, 100 GB/s) and only pays at large
+    batch (71.6 against 102.8 ms at 386).
 - **AFD's benefit is throughput per GPU at its larger batch** (`pair_throughput.png`). At each
   design's largest batch (2K): one GPU 2,068 tok/s per GPU (B = 115, 55.6 ms); AFD with overlap
   2,880 (B = 386, 67.0 ms, 1.39×); AFD without overlap 1,877 (0.91×, it loses). With overlap the
