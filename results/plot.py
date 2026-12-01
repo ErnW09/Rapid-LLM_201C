@@ -171,7 +171,7 @@ def fig_c5():
             ax.plot(dd.batch_total / m, dd.step_avg_ms, style, color=COLOR[f"afd_{m}:1"] if m == 4 else COLOR["afd_1:1"],
                     label=label, marker="o", markersize=3)
         ax.set_xscale("log", base=2)
-        ax.set_xlabel("sequences per attention GPU")
+        ax.set_xlabel("batch size per attention GPU")
         ax.set_ylabel("ms per decode step")
         ax.set_title(f"AFD {m}:1, realism on", loc="left", color=INK)
         ax.legend(fontsize=7)
