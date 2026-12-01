@@ -178,6 +178,42 @@ def fig_c5():
     _save(fig, "c5_microbatch.png")
 
 
+# AFD 4:1 drawn next to 1:1 on one axis: the palette green (#008a17) and orange fail the red-green CVD check
+# (protan ΔE 3.6), so this figure uses a darker step of the same green (ΔE 12.9).
+AFD_4_DARK = "#006c12"
+
+
+def fig_c5_throughput():
+    """C5: AFD 1:1 vs 4:1 tok/s per decode GPU, one panel per schedule (4 micro-batches omitted: always worse)."""
+    f = pd.read_csv(HERE / "c5" / "microbatch.csv")
+    f = f[f.realism == 1]
+    designs = ((1, "AFD 1:1 (2 GPUs)", COLOR["afd_1:1"], "o"), (4, "AFD 4:1 (5 GPUs)", AFD_4_DARK, "s"))
+    schedules = (("fanout_nooverlap", "No overlap"), ("microbatch_2", "2 micro-batches"),
+                 ("fanout_overlap", "Perfect-overlap bound"))
+    fig, axes = plt.subplots(1, 3, figsize=(11, 3.9), sharey=True, sharex=True)
+    for ax, (variant, title) in zip(axes, schedules):
+        end = {}
+        for m, label, color, marker in designs:
+            d = f[(f.m == m) & (f.variant == variant)].sort_values("batch_total")
+            x, y = d.batch_total / m, d.tok_per_s_per_gpu
+            ax.plot(x, y, "-", color=color, marker=marker, markersize=4.5, label=label)
+            end[m] = y.iloc[-1]
+            ax.annotate(f"{y.iloc[-1]:,.0f}", (x.iloc[-1], y.iloc[-1]), xytext=(6, 0), textcoords="offset points",
+                        va="center", fontsize=8, color=INK)
+        ax.text(0.03, 0.95, f"at the largest batch: 4:1 = {end[4] / end[1]:.2f}× 1:1", transform=ax.transAxes,
+                fontsize=8, color=INK2, va="top")
+        ax.set_xscale("log", base=2)
+        ax.set_xlabel("batch size per attention GPU")
+        ax.set_title(title, loc="left", color=INK)
+    axes[0].set_xlim(0.75, 1100)  # room for the end labels
+    axes[0].set_ylabel("tok/s per decode GPU")
+    axes[0].yaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda v, _: f"{v:,.0f}"))
+    axes[0].legend(fontsize=8, loc="center left")
+    fig.suptitle("AFD 1:1 vs 4:1 throughput (realism on). Equal step times would give 1.6×: "
+                 "4 of 5 GPUs run attention vs 1 of 2.", x=0.01, ha="left", fontsize=9, color=INK2)
+    _save(fig, "c5_throughput.png")
+
+
 def fig_c7():
     f = pd.read_csv(HERE / "c7" / "pools.csv")
     f = f[(f.realism == 1) & (f.bw_GBps == 400) & (f.latency_us == 1)]
@@ -1080,7 +1116,7 @@ def fig_pair_ttft():
 
 
 def main():
-    for fn in (fig_mn, fig_c2, fig_c3, fig_c5, fig_c7, fig_c8, fig_v2, fig_c9,
+    for fn in (fig_mn, fig_c2, fig_c3, fig_c5, fig_c5_throughput, fig_c7, fig_c8, fig_v2, fig_c9,
                fig_slide_scorecard, fig_slide_prompt, fig_slide_link, fig_slide_capacity, fig_slide_required_table,
                fig_story_1_batch, fig_story_2_tpot, fig_story_3_ttft, fig_story_4_throughput,
                fig_pair_tpot, fig_pair_ttft, fig_pair_throughput):

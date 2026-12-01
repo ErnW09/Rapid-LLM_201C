@@ -115,6 +115,11 @@ becomes the limit.
 - **Two micro-batches recover most of the overlap at large batch,** where attention dominates.
   Four are worse than none, because every micro-batch re-reads the expert weights (MegaScale-Infer
   caps at 4 for the same reason).
+- **4:1's gain over 1:1 is mostly GPU count** (`results/figures/c5_throughput.png`). At the same
+  load per attention GPU the two step times are nearly equal, because the FFN reads its weights once
+  either way, so 4:1 gets at most 1.6× per GPU (4 of 5 GPUs hold sequences, against 1 of 2). The
+  overlap bound reaches 1.60×. No overlap (1.51×) and 2 micro-batches (1.54×) fall a little short,
+  because the 4:1 FFN processes 4× the tokens.
 - **The pyramid (1 attention : n FFN) buys latency, not throughput.** At B = 32 with overlap, the
   step falls from 29.6 ms (1:1) to 16.3 ms (1:2) and 11.0 ms (1:4). Without overlap, 1:1 has the
   most tok/s per GPU.
