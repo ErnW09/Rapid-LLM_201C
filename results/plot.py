@@ -28,6 +28,14 @@ COLOR = {  # design -> fixed hue (never cycled)
     "dp_ep2": "#ee7fac",
     "afd_4:1": "#008a17",
 }
+# AFD without overlap gets its own hue (not a lighter or dashed orange), so the two AFD lines differ by
+# color as well as by line style. Every figure uses it for the no-overlap AFD series.
+NO_OVERLAP = "#9b2fae"
+OVERLAP = COLOR["afd_1:1"]
+
+
+def _afd_color(overlap):
+    return OVERLAP if overlap else NO_OVERLAP
 LABEL = {"single": "1 GPU (2 independent)", "afd_1:1": "AFD 1:1", "tp2": "TP2", "pp2": "PP2",
          "dp_ep2": "DP attention + EP2", "afd_4:1": "AFD 4:1"}
 
@@ -54,9 +62,10 @@ def _frontier_panel(ax, f, title, designs):
             continue
         key = design if design in COLOR else design.split("_")[0]
         label = LABEL.get(design, design) + ("" if style == "-" else " (no overlap)")
-        ax.plot(d.step_avg_ms, d.tok_per_s_per_gpu, style, color=COLOR[key], label=label, marker="o", markersize=3)
+        color = NO_OVERLAP if "nooverlap" in variant else COLOR[key]
+        ax.plot(d.step_avg_ms, d.tok_per_s_per_gpu, style, color=color, label=label, marker="o", markersize=3)
         end = d.iloc[-1]
-        ax.plot(end.step_avg_ms, end.tok_per_s_per_gpu, "o", color=COLOR[key], markersize=7,
+        ax.plot(end.step_avg_ms, end.tok_per_s_per_gpu, "o", color=color, markersize=7,
                 markeredgecolor="white", markeredgewidth=1.5)
         ax.annotate(f"B={int(end.batch_total)}", (end.step_avg_ms, end.tok_per_s_per_gpu), textcoords="offset points",
                     xytext=(5, 2), fontsize=7, color=INK2)
@@ -85,14 +94,15 @@ def fig_c1():
         if d.empty:
             continue
         label = LABEL[design] + ("" if style == "-" else " (no overlap)")
-        ax.plot(d.batch_total, d.step_avg_ms, style, color=COLOR[design], label=label, marker="o", markersize=3)
+        color = NO_OVERLAP if "nooverlap" in variant else COLOR[design]
+        ax.plot(d.batch_total, d.step_avg_ms, style, color=color, label=label, marker="o", markersize=3)
         end = d.iloc[-1]
-        ax.plot(end.batch_total, end.step_avg_ms, "o", color=COLOR[design], markersize=7,
+        ax.plot(end.batch_total, end.step_avg_ms, "o", color=color, markersize=7,
                 markeredgecolor="white", markeredgewidth=1.5)
         offset, va = place.get((design, variant), ((6, -4), "top"))
         ax.annotate(f"B={int(end.batch_total)}\n{end.tok_per_s_per_gpu:,.0f} tok/s per GPU",
                     (end.batch_total, end.step_avg_ms), textcoords="offset points", xytext=offset,
-                    fontsize=7, color=COLOR[design], va=va, zorder=5,
+                    fontsize=7, color=color, va=va, zorder=5,
                     bbox=dict(boxstyle="round,pad=0.15", fc="white", ec="none", alpha=0.85))
     ax.set_xscale("log", base=2)
     ticks = [2 ** i for i in range(11)]
@@ -282,7 +292,7 @@ def fig_c9():
     ax = axes[1]
     d = prompt[(prompt.output == 128) & (prompt.bw_GBps == 25) & (prompt.latency_us == 20)].dropna(subset=["gain_dec"])
     for real, ov, style, color, label in ((1, 1, "-", COLOR["afd_1:1"], "realism, overlap"),
-                                          (1, 0, "--", COLOR["afd_1:1"], "realism, no overlap"),
+                                          (1, 0, "--", NO_OVERLAP, "realism, no overlap"),
                                           (0, 1, "-", COLOR["single"], "stock, overlap")):
         dd = d[(d.realism == real) & (d.overlap == ov)].sort_values("prompt")
         ax.plot(dd.prompt, dd.gain_dec, style, color=color, marker="o", markersize=3, label=label)
@@ -306,7 +316,7 @@ SPLITS = [  # (label, setup in the CSVs, overlap, color, style)
     ("Unified 8×(P+A+F)", "8 single (unified)", None, "#257de0", "-"),
     ("P/D 2P+6(A+F)", "2P+6D", None, "#00b894", "-"),
     ("3 pools 2P+3A+3F, overlap", "2P+3A+3F", 1, "#f47230", "-"),
-    ("3 pools 2P+3A+3F, no overlap", "2P+3A+3F", 0, "#f47230", "--"),
+    ("3 pools 2P+3A+3F, no overlap", "2P+3A+3F", 0, NO_OVERLAP, "--"),
 ]
 SLIDE_RC = {"font.size": 11, "axes.titlesize": 12, "axes.labelsize": 11, "legend.fontsize": 10,
             "xtick.labelsize": 10, "ytick.labelsize": 10}
@@ -448,7 +458,7 @@ def fig_slide_link():
         pd_ = _split_rows(f, "2P+6D", None).sort_values("bw_GBps")
         for ov, style in ((1, "-"), (0, "--")):
             d = _split_rows(f, "2P+3A+3F", ov).sort_values("bw_GBps")
-            ax.plot(d.bw_GBps, d.decode_req_s.values / pd_.decode_req_s.values, style, color="#f47230", marker="o",
+            ax.plot(d.bw_GBps, d.decode_req_s.values / pd_.decode_req_s.values, style, color=_afd_color(ov), marker="o",
                     markersize=4, label="3 pools ÷ P/D" + (", overlap" if ov else ", no overlap"))
         ov_end = le[le.overlap == 1].bw_end_GBps_at_20us
         if len(ov_end) and pd.notna(ov_end.iloc[0]) and str(ov_end.iloc[0]) != "":
@@ -487,7 +497,7 @@ def fig_slide_capacity():
                 label="decode capacity, P/D: 6 × (A+F)")
         for ov, style in ((1, "-"), (0, "--")):
             d = _split_rows(f, "2P+3A+3F", ov).sort_values("prompt")
-            ax.plot(d.prompt, d.decode_req_s, style, color="#f47230", marker="o", markersize=4,
+            ax.plot(d.prompt, d.decode_req_s, style, color=_afd_color(ov), marker="o", markersize=4,
                     label="decode capacity, 3 pools: 3A + 3F" + (", overlap" if ov else ", no overlap"))
         ax.fill_between(pd_.prompt, 1e-3, pd_.prefill_req_s, color="#f2f2f2", zorder=0)
         ax.text(pd_.prompt.iloc[-1], pd_.prefill_req_s.iloc[-1] * 0.6, "delivered ≤ prefill supply",
@@ -510,7 +520,7 @@ def fig_slide_capacity():
         ends = ends[(ends.realism == 1) & (ends.output == 128) & (ends.bw_GBps == 25) & (ends.latency_us == 20)]
         for ov, style in ((1, "-"), (0, "--")):
             d = g[g.overlap == ov].sort_values("prompt")
-            ax.plot(d.prompt, d.gain_dec, style, color="#f47230", marker="o", markersize=4,
+            ax.plot(d.prompt, d.gain_dec, style, color=_afd_color(ov), marker="o", markersize=4,
                     label="3 pools ÷ P/D" + (", overlap" if ov else ", no overlap"))
             if ov:
                 for x, y in zip(d.prompt, d.gain_dec):
@@ -634,7 +644,7 @@ def fig_slide_required_table():
 ARCH = {  # name -> (color, hatch)
     "Unified": ("#257de0", ""),
     "P/D": ("#00b894", ""),
-    "Three pools, no overlap": ("#f8b48f", "//"),
+    "Three pools, no overlap": (NO_OVERLAP, "//"),
     "Three pools, perfect overlap": ("#f47230", ""),
 }
 ARCH_SETUP = {"Unified": ("8 single (unified)", None), "P/D": ("2P+6D", None),
@@ -703,7 +713,7 @@ def fig_story_2_tpot():
     links = [(25, 20), (25, 1), (400, 20), (400, 1)]
     labels = [f"{bw} GB/s\n{lat} µs" for bw, lat in links]
     series = [("Unified = P/D (1 GPU)", "P/D", None, "#00b894", "-", "s"),
-              ("Three pools, no overlap", "Three pools", 0, "#f47230", "--", "o"),
+              ("Three pools, no overlap", "Three pools", 0, NO_OVERLAP, "--", "o"),
               ("Three pools, perfect overlap", "Three pools", 1, "#f47230", "-", "o")]
     with plt.rc_context(SLIDE_RC):
         fig, axes = plt.subplots(1, 2, figsize=(12, 4.6))
@@ -833,7 +843,7 @@ def fig_story_4_throughput():
 
 PAIR_SERIES = [  # (label, design, overlap, color, style, marker)
     ("1 GPU", "1 GPU", None, "#257de0", "-", "s"),
-    ("AFD 1A+1F, no overlap", "AFD 1A+1F", 0, "#f47230", "--", "o"),
+    ("AFD 1A+1F, no overlap", "AFD 1A+1F", 0, NO_OVERLAP, "--", "o"),
     ("AFD 1A+1F, overlap", "AFD 1A+1F", 1, "#f47230", "-", "o"),
 ]
 PAIR_BASE = {"prompt": 2048, "output": 128, "batch": 32, "link": (100.0, 5.0)}  # the required point, O = 128
