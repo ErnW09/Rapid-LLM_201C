@@ -1077,9 +1077,12 @@ def study_c9(out: Path = sw.RESULTS / "c9") -> Path:
 C10_PROMPTS = (1024, 2048, 4096, 8192, 16384, 32768)
 C10_OUTPUTS = (32, 128, 256)
 C10_BATCHES = (1, 8, 32, 64, 128, 256, 512)
-# Slower links at 20 µs (where the transfer stops hiding behind compute), then the slide's four + required.
-C10_LOW_LINKS = ((0.1, 20.0), (0.25, 20.0), (0.5, 20.0), (1.0, 20.0), (2.5, 20.0), (10.0, 20.0))
-C10_LINKS = C10_LOW_LINKS + ((25.0, 20.0), (25.0, 1.0), (100.0, 5.0), (400.0, 20.0), (400.0, 1.0))
+# Every bandwidth at every latency, down to where the transfer stops hiding behind compute (it
+# includes the slide's four links), plus the required 100 GB/s / 5 µs.
+C10_BANDWIDTHS_GBPS = (0.1, 0.25, 0.5, 1.0, 2.5, 10.0, 25.0, 100.0, 400.0)
+C10_LATENCIES_US = (1.0, 10.0, 20.0)
+C10_REQUIRED_LINK = (100.0, 5.0)
+C10_LINKS = tuple(itertools.product(C10_BANDWIDTHS_GBPS, C10_LATENCIES_US)) + (C10_REQUIRED_LINK,)
 
 
 def c10_batches(base: sw.Setup) -> Tuple[List[int], int]:
