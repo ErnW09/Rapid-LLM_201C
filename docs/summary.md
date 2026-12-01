@@ -320,10 +320,13 @@ on the same 8 GPUs?
 ### 12. The 1A + 1F pair: TTFT and TPOT, with and without overlap (C10)
 
 `results/c10/pair.csv` sweeps batch (1 up to the attention GPU's limit, with one GPU's limit on the
-grid too), prompt (1K–32K), output (32, 128, 256) and eleven links (the slide's four, 100 GB/s /
-5 µs, and 0.1–10 GB/s at 20 µs), stock and realism, next to one GPU at the same batch. Figures:
-`results/figures/pair_tpot.png` (its link axis reaches 0.1 GB/s: with overlap the transfer stays
-hidden down to 0.25 GB/s at batch 32), `pair_ttft.png`, `pair_throughput.png`.
+grid too), prompt (1K–32K), output (32, 128, 256) and 28 links (every bandwidth from 0.1 to
+400 GB/s at 1, 10 and 20 µs, which includes the slide's four, plus the required 100 GB/s / 5 µs),
+stock and realism, next to one GPU at the same batch. Figures: `results/figures/pair_tpot.png`,
+`pair_ttft.png`, `pair_throughput.png`. In the TPOT and TTFT figures, color is the design and every
+line is solid, except on the right-hand link panel: there bandwidth is on the x axis and line style is
+the latency (solid 1 µs, dashed 10 µs, dotted 20 µs); stars mark the required link of the other two
+panels.
 - **TPOT** = mean of the first and last decode steps (R1's decode time / O).
 - **TTFT** = prefill + the exposed KV handoff + the first decode step (R1's definition), with a
   static batch. A batch above the largest prefill candidate is prefilled in chunks of the largest
@@ -350,6 +353,12 @@ Realism on, prompt 2K, output 128, 100 GB/s / 5 µs:
 - **TPOT: overlap is 25–43% below one GPU at the same batch; no overlap is 1–4% above it.** With
   overlap the step is the slower of attention and FFN: FFN-bound and flat (29.6 ms) from 1K to 8K at
   batch 32, attention-bound past that. The link moves only the no-overlap line (39.4–41.7 ms).
+- **On a slow link, TTFT suffers first; latency barely matters** (prompt 2K, batch 32). The KV
+  handoff is hidden at 10 GB/s and up and shows from 2.5 GB/s; overlap TPOT stays flat down to
+  0.25 GB/s, because each layer's hidden state is about a thousand times smaller than its KV. Going
+  from 1 to 20 µs adds 1.8 ms to no-overlap TPOT (2 transfers × 48 layers × 19 µs), nothing to
+  overlap TPOT while the transfer is hidden (0.9 ms at 0.1 GB/s, where the link is the slowest
+  stage), and at most 2.7 ms to TTFT.
 - One GPU stops at its memory limit (115 sequences at 2K); the pair continues to 386.
 - **What "perfect overlap" assumes** (it is the course's bound, max(tA, tF, tc) per layer):
   - **Enough independent micro-batches.** At batch 1 there are none (one token per step), so the

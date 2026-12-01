@@ -852,12 +852,14 @@ def fig_story_4_throughput():
 
 # ---------------------------------------------------------------------------- C10: the 1A + 1F pair
 
-PAIR_SERIES = [  # (label, design, overlap, color, style, marker)
+PAIR_SERIES = [  # (label, design, overlap, color, style, marker). All solid: line style is the link latency.
     ("1 GPU", "1 GPU", None, "#257de0", "-", "s"),
-    ("AFD 1A+1F, no overlap", "AFD 1A+1F", 0, NO_OVERLAP, "--", "o"),
+    ("AFD 1A+1F, no overlap", "AFD 1A+1F", 0, NO_OVERLAP, "-", "o"),
     ("AFD 1A+1F, overlap", "AFD 1A+1F", 1, "#f47230", "-", "o"),
 ]
 PAIR_BASE = {"prompt": 2048, "output": 128, "batch": 32, "link": (100.0, 5.0)}  # the required point, O = 128
+# The link panels sweep bandwidth on the x axis; line style tells the link latency apart (µs).
+PAIR_LATENCY_STYLES = ((1.0, "-"), (10.0, "--"), (20.0, ":"))
 
 
 def _pair(f, design, ov, link):
@@ -867,14 +869,53 @@ def _pair(f, design, ov, link):
     return d
 
 
-PAIR_LINKS = [(25.0, 20.0), (25.0, 1.0), (100.0, 5.0), (400.0, 20.0), (400.0, 1.0)]
-# TPOT's link axis also reaches down to 0.1 GB/s (at 20 µs), where the transfer stops hiding.
-PAIR_TPOT_LINKS = [(0.1, 20.0), (0.25, 20.0), (0.5, 20.0), (1.0, 20.0), (2.5, 20.0), (10.0, 20.0)] + PAIR_LINKS
+def _pair_link_panel(ax, f, metric, pb):
+    """``metric`` against link bandwidth (log), one line per latency, at the required prompt, output
+    and batch. One GPU has no link: a flat line. Stars: the required link of the other two panels."""
+    g = f[(f.prompt == pb["prompt"]) & (f.output == pb["output"]) & (f.batch == pb["batch"])]
+    afd = g[g.design == "AFD 1A+1F"]
+    bws = sorted(afd[afd.latency_us.isin([lat for lat, _ in PAIR_LATENCY_STYLES])].bw_GBps.unique())
+    label, _, _, color, _, _ = PAIR_SERIES[0]
+    one = float(g[g.design == "1 GPU"][metric].iloc[0])
+    ax.plot([bws[0], bws[-1]], [one, one], "-", color=color, label=label)
+    for label, design, ov, color, _, marker in PAIR_SERIES[1:]:
+        d = afd[afd.overlap == ov]
+        for lat, style in PAIR_LATENCY_STYLES:
+            s = d[d.latency_us == lat].sort_values("bw_GBps")
+            ax.plot(s.bw_GBps, s[metric], style, color=color, marker=marker, markersize=3)
+        req = d[(d.bw_GBps == pb["link"][0]) & (d.latency_us == pb["link"][1])]
+        ax.plot(req.bw_GBps, req[metric], "*", color=color, markersize=11, markeredgecolor="white", zorder=5)
+    ax.set_xscale("log")
+    ax.set_xticks(bws, [f"{b:g}" for b in bws], fontsize=8)
+    ax.xaxis.set_minor_formatter(matplotlib.ticker.NullFormatter())
+    ax.set_xlabel(f"link bandwidth, GB/s (prompt {pb['prompt'] // 1024}K, batch {pb['batch']})")
+    handles = [matplotlib.lines.Line2D([], [], color=INK2, linestyle=style, label=f"{lat:g} µs")
+               for lat, style in PAIR_LATENCY_STYLES]
+    handles.append(matplotlib.lines.Line2D([], [], color=INK2, marker="*", markersize=9, linestyle="",
+                                           label=f"{pb['link'][0]:g} GB/s, {pb['link'][1]:g} µs (left panels)"))
+    ax.legend(handles=handles, title="link latency", loc="upper right", fontsize=8, title_fontsize=8)
+    # Where the link stops hiding: the lowest swept bandwidth at which the AFD lines are still flat.
+    at = afd[afd.latency_us.isin([lat for lat, _ in PAIR_LATENCY_STYLES])]
+    if metric == "ttft_s":
+        hidden = at.groupby("bw_GBps").kv_handoff_exposed_s.max()
+        spread = at.groupby(["bw_GBps", "overlap"]).ttft_s.agg(lambda v: v.max() - v.min()).max() * 1e3
+        note = (f"the KV handoff hides behind prefill at\n{hidden[hidden == 0].index.min():g} GB/s and up "
+                f"(shows from {hidden[hidden > 0].index.max():g}); below,\nTTFT grows as KV size / bandwidth. "
+                f"Latency\nmoves TTFT by ≤ {spread:.1f} ms: its lines coincide")
+    else:
+        ov = at[at.overlap == 1]
+        flat = ov.tpot_ms.min()
+        lowest = ov.groupby("bw_GBps").tpot_ms.max()
+        spread = at[at.overlap == 0].groupby("bw_GBps").tpot_ms.agg(lambda v: v.max() - v.min())
+        note = (f"with overlap the transfer hides behind\nthe FFN down to "
+                f"{lowest[lowest <= flat * 1.001].index.min():g} GB/s. 1 → 20 µs latency\nadds "
+                f"{spread.max():.1f} ms without overlap, and\nnothing with overlap while the link hides")
+    ax.text(0.98, 0.42, note, transform=ax.transAxes, ha="right", va="bottom", fontsize=8, color=INK2)
 
 
-def _pair_figure(metric, ylabel, name, title, links=PAIR_LINKS):
-    """One row of three panels for ``metric``: against batch, prompt and link (other inputs at the
-    required point: prompt 2048, output 128, batch 32, 100 GB/s / 5 µs). Realism on."""
+def _pair_figure(metric, ylabel, name, title):
+    """One row of three panels for ``metric``: against batch, prompt and link bandwidth (other inputs
+    at the required point: prompt 2048, output 128, batch 32, 100 GB/s / 5 µs). Realism on."""
     f = pd.read_csv(HERE / "c10" / "pair.csv")
     f = f[f.realism == 1]
     pb = PAIR_BASE
@@ -888,13 +929,8 @@ def _pair_figure(metric, ylabel, name, title, links=PAIR_LINKS):
             # 2. against prompt
             d = _pair(f[(f.batch == pb["batch"]) & (f.output == pb["output"])], design, ov, pb["link"]).sort_values("prompt")
             axes[1].plot(d.prompt, d[key], style, color=color, marker=marker, markersize=4, label=label)
-            # 3. against link
-            g = f[(f.prompt == pb["prompt"]) & (f.output == pb["output"]) & (f.batch == pb["batch"]) & (f.design == design)]
-            ys = []
-            for link in links:
-                dd = g if ov is None else g[(g.overlap == ov) & (g.bw_GBps == link[0]) & (g.latency_us == link[1])]
-                ys.append(float(dd[key].iloc[0]))
-            axes[2].plot(range(len(links)), ys, style, color=color, marker=marker, markersize=4, label=label)
+        # 3. against link bandwidth, one line per latency
+        _pair_link_panel(axes[2], f, metric, pb)
         axes[0].set_xscale("log", base=2)
         gb = f[(f.prompt == pb["prompt"]) & (f.output == pb["output"])]
         limits = {int(gb.b_max_single_gpu.iloc[0]), int(gb.b_max_attention_gpu.iloc[0])}
@@ -926,20 +962,14 @@ def _pair_figure(metric, ylabel, name, title, links=PAIR_LINKS):
                         f"the three designs overlap: they share\nthe prefill and differ by ≤ {spread:.0f} ms\n"
                         f"(first decode step + exposed KV handoff)",
                         transform=ax.transAxes, ha="right", va="bottom", fontsize=8, color=INK2)
-        if len(links) > len(PAIR_LINKS):  # many links: bandwidth in GB/s on the axis label, to fit the ticks
-            axes[2].set_xticks(range(len(links)), [f"{bw:g}\n{lat:g} µs" for bw, lat in links], fontsize=8)
-            axes[2].set_xlabel(f"link: GB/s, latency (prompt {pb['prompt'] // 1024}K, batch {pb['batch']})")
-        else:
-            axes[2].set_xticks(range(len(links)), [f"{bw:g} GB/s\n{lat:g} µs" for bw, lat in links])
-            axes[2].set_xlabel(f"link (prompt {pb['prompt'] // 1024}K, batch {pb['batch']})")
         for ax in axes:
             ax.set_ylabel(ylabel)
             if metric == "ttft_s":
                 ax.set_yscale("log")
                 ax.yaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda v, _: f"{v:g}"))
+                ax.yaxis.set_minor_formatter(matplotlib.ticker.NullFormatter())
         if metric == "ttft_s":
-            axes[2].set_yscale("linear")
-            axes[2].set_ylim(0, axes[2].get_ylim()[1] * 1.15)
+            axes[2].set_ylim(1, axes[2].get_ylim()[1] * 4)  # a labelled tick under the flat lines; room above
         else:
             for ax in axes:
                 ax.set_ylim(0, ax.get_ylim()[1] * 1.1)
@@ -1014,7 +1044,7 @@ def fig_pair_throughput():
 
 
 def fig_pair_tpot():
-    _pair_figure("tpot_ms", "TPOT (ms per output token)", "pair_tpot.png", "TPOT", links=PAIR_TPOT_LINKS)
+    _pair_figure("tpot_ms", "TPOT (ms per output token)", "pair_tpot.png", "TPOT")
 
 
 def fig_pair_ttft():
