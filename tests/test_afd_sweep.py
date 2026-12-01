@@ -100,9 +100,10 @@ def test_parse_run_output():
 
 
 def test_r1_ttft_is_the_simulators_prefill_plus_first_decode_step():
-    # inference_timing.calc_total_inference_time: TTFT = prefill + decode step 0.
+    # inference_timing.calc_total_inference_time: TTFT = prefill + decode step 0 (one GPU: no handoff).
     row = sw.r1_row(sw.Setup(), 32, sw.parse_run_output(CANNED))
     assert row["ttft_s"] == pytest.approx(2.5209 + 0.1524110, rel=1e-12)
+    assert row["kv_handoff_exposed_s"] == 0.0
     assert row["step_avg_ms"] == pytest.approx(39.0769 / 256 * 1e3, rel=1e-12)
 
 

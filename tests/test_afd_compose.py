@@ -116,17 +116,32 @@ def _point(first_s, last_s, batch=100):
     return ac.Point("single", "test", 1, batch, first_s, last_s, {})
 
 
-def test_pool_ttft_waits_for_the_prefill_the_kv_of_the_batch_and_one_average_step():
+def _split(tau, head, emb=0.0004, layers=48):
+    return {"embedding": emb, "layers": [tau] * layers, "head": head}
+
+
+@pytest.mark.parametrize("bw, tau, head", [
+    (25e9, 0.030, 0.001),   # fast link: one layer's KV (4 ms) beats one layer (30 ms); the last one shows
+    (25e9, 0.030, 0.010),   # ... and a longer head hides it
+    (0.1e9, 0.030, 0.001),  # slow link (1 s per layer): the link sets the pace
+])
+def test_pool_ttft_waits_for_the_prefill_the_streamed_kv_and_one_average_step(monkeypatch, bw, tau, head):
+    # Decision 16: the prefill GPU sends each layer's KV for its whole prefill batch as soon as the
+    # layer is done; every request of the batch waits the part of the stream prefill doesn't hide.
     p = _point(0.050, 0.070)
-    link = (25e9, 20e-6)
-    prompt, p_batch, t_prefill = 1024, 48, 1.5
+    link = (bw, 20e-6)
+    prompt, p_batch, t_prefill, L = 1024, 48, 1.5, 48
+    split = _split(tau, head)
+    monkeypatch.setattr(ac, "prefill_split", lambda base, batch: split)
     r = ac.pool_system(REAL, prompt, 32, 2, ("single", 1, 6, p), p_batch, t_prefill, link)
-    h = 20e-6 + prompt * ac.kv_bytes_per_token(REAL) / 25e9
-    assert r["kv_handoff_s"] == pytest.approx(h, rel=1e-12)
-    # Request i of the prefill batch gets its KV i * h after the prefill; the mean is (B_P + 1) / 2 * h.
-    assert r["kv_wait_s"] == pytest.approx(np.mean([i * h for i in range(1, p_batch + 1)]), rel=1e-12)
+    K = 20e-6 + p_batch * prompt * ac.kv_bytes_per_token(REAL) / L / bw
+    assert r["kv_layer_message_s"] == pytest.approx(K, rel=1e-12)
+    e = split["embedding"]
+    landed = e + tau + (L - 1) * max(tau, K) + K  # closed form for identical layers
+    end = e + L * tau + head
+    assert r["kv_wait_s"] == pytest.approx(max(0.0, landed - end), rel=1e-9, abs=1e-15)
     assert r["ttft_s"] == pytest.approx(t_prefill + r["kv_wait_s"] + p.avg_s, rel=1e-12)
-    assert r["ttft_max_s"] == pytest.approx(t_prefill + p_batch * h + p.avg_s, rel=1e-12)
+    assert r["ttft_max_s"] == r["ttft_s"]
     assert r["first_step_ms"] == pytest.approx(60.0, rel=1e-12)
 
 
@@ -143,6 +158,6 @@ def test_unified_ttft_waits_for_the_whole_static_batch_then_decode_step_0():
 
 def test_pool_and_unified_ttft_agree_when_they_should():
     # One prefill chunk, a free link, and a step that doesn't grow with context: same TTFT.
-    pool = ac.pool_ttft(1.5, 48, 0.0, 0.06)
+    pool = ac.pool_ttft(1.5, 0.0, 0.06)
     unified = ac.unified_ttft(1.5, 0.06)
     assert pool["ttft_s"] == unified["ttft_s"] == pool["ttft_max_s"]

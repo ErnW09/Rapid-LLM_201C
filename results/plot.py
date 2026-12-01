@@ -611,8 +611,8 @@ def fig_slide_required_table():
     with plt.rc_context(SLIDE_RC):
         fig = plt.figure(figsize=(14, 7.6))
         _table(fig.add_axes([0.01, 0.47, 0.98, 0.39]), "Time per token and throughput",
-               ["Output\ntokens", "System", "GPUs", "Decode step\nfirst / last (ms)", "TPOT\n(ms)", "Decode\ntime (s)",
-                "tok/s", "tok/s\nper GPU", "TTFT\n(s)", "Largest batch"],
+               ["Output\ntokens", "System", "Decode\nGPUs", "Decode step\nfirst / last (ms)", "TPOT\n(ms)", "Decode\ntime (s)",
+                "tok/s", "tok/s per\ndecode GPU", "TTFT\n(s)", "Largest batch"],
                main_rows, [0.7, 1.9, 0.6, 1.5, 0.8, 0.9, 0.7, 0.9, 0.7, 1.9], shade, left_cols=(1,))
         _table(fig.add_axes([0.01, 0.13, 0.50, 0.22]), "Per-layer terms, output 256 (µs per layer)",
                ["Decode step", "Attention\ntA", "FFN\ntF", "Transfer tc, one way\n(latency + data)", "Output head\n(ms per step)"],
@@ -623,8 +623,10 @@ def fig_slide_required_table():
         fig.text(0.01, 0.95, "Required evaluation: Qwen3-30B-A3B on one A100 80 GB, batch 32, prompt 2048, "
                  "link 100 GB/s / 5 µs (stock simulator)", ha="left", va="top", color=INK, fontsize=14)
         fig.text(0.01, 0.015,
-                 f"TPOT = decode time / output tokens. TTFT = prefill ({prefill:.2f} s, one GPU) + first decode step. "
-                 f"tok/s per GPU divides by 2 for AFD. Transfer adds 2 × 48 × tc ≈ "
+                 f"TPOT = decode time / output tokens. TTFT = prefill ({prefill:.2f} s) + exposed KV handoff + first decode "
+                 f"step; AFD's prefill GPU streams each layer's KV to the attention GPU, and prefill hides all but "
+                 f"{runs.kv_handoff_exposed_s.max() * 1e3:.1f} ms of it.\n"
+                 f"tok/s per decode GPU divides by 2 for AFD (the prefill GPU is not counted). Transfer adds 2 × 48 × tc ≈ "
                  f"{2 * 48 * lay.tc_us.iloc[0] / 1e3:.2f} ms per step.\n"
                  f"The FFN is mostly kernel-launch overhead (9 µs × 128 experts × 2 GEMMs = 2,304 µs per layer). "
                  f"The one-GPU prefill peak is {over:.2f} GiB over the 80 GiB card (logits for every prompt token).",
@@ -752,6 +754,7 @@ def fig_story_3_ttft():
              ("first decode step", "#444444")]
     with plt.rc_context(SLIDE_RC):
         fig, axes = plt.subplots(1, 2, figsize=(13, 4.8))
+        ttft, kv_slow = {}, 0.0
         for ax, prompt in zip(axes, (1024, 32768)):
             xt, xl = [], []
             for g, (link, lname) in enumerate(((SLOW, "25 GB/s, 20 µs"), (FAST, "400 GB/s, 1 µs"))):
@@ -761,6 +764,9 @@ def fig_story_3_ttft():
                     x = g * (len(archs) + 1) + i
                     step = r.first_step_ms / 1e3
                     kv = r.kv_wait_s
+                    ttft[(prompt, g, arch)] = r.ttft_s
+                    if g == 0:
+                        kv_slow = max(kv_slow, kv)
                     pre = r.ttft_s - step - kv
                     bottom = 0.0
                     for (pname, pcolor), v in zip(parts, (pre, kv, step)):
@@ -782,10 +788,14 @@ def fig_story_3_ttft():
         handles, labels = axes[0].get_legend_handles_labels()
         fig.legend(handles, labels, loc="lower center", ncol=3, fontsize=10, bbox_to_anchor=(0.5, -0.06))
         fig.text(0.01, -0.13,
-                 "Bar outline = architecture. Disaggregated: own prefill batch + mean wait for the batch's KV to "
-                 "cross the link + one decode step. Unified: prefill of its whole static decode batch + decode step 0.",
+                 "Bar outline = architecture. Disaggregated: own prefill batch + the part of the layer-by-layer KV "
+                 "stream that prefill does not hide + one decode step. Unified: prefill of its whole static decode "
+                 "batch + decode step 0.",
                  fontsize=9, color=INK2)
-        fig.suptitle("3. TTFT: separating prefill cuts TTFT 4.4–7×; the KV handoff adds ≤ 0.13 s even at 25 GB/s",
+        cuts = [ttft[(p, g, "Unified")] / v for (p, g, a), v in ttft.items() if a != "Unified"]
+        kv_text = ("the streamed KV handoff is fully hidden even at 25 GB/s" if kv_slow < 5e-4
+                   else f"the streamed KV handoff adds ≤ {kv_slow:.2f} s at 25 GB/s")
+        fig.suptitle(f"3. TTFT: separating prefill cuts TTFT {min(cuts):.1f}–{max(cuts):.1f}×; {kv_text}",
                      x=0.01, ha="left", color=INK, fontsize=14)
         fig.tight_layout(rect=(0, 0.02, 1, 0.95))
         _save_slide(fig, "story_3_ttft.png")
@@ -912,7 +922,8 @@ def _pair_figure(metric, ylabel, name, title, links=PAIR_LINKS):
                 g = main[(main[keys[0]] == keys[1]) & (main.output == pb["output"])]
                 spread = (g.groupby(keys[2]).ttft_s.max() - g.groupby(keys[2]).ttft_s.min()).max() * 1e3
                 ax.text(0.98, 0.3 if ax is axes[1] else 0.04,
-                        f"the three designs overlap: they share\nthe prefill and differ by ≤ {spread:.0f} ms\n(the first decode step)",
+                        f"the three designs overlap: they share\nthe prefill and differ by ≤ {spread:.0f} ms\n"
+                        f"(first decode step + exposed KV handoff)",
                         transform=ax.transAxes, ha="right", va="bottom", fontsize=8, color=INK2)
         if len(links) > len(PAIR_LINKS):  # many links: bandwidth in GB/s on the axis label, to fit the ticks
             axes[2].set_xticks(range(len(links)), [f"{bw:g}\n{lat:g} µs" for bw, lat in links], fontsize=8)

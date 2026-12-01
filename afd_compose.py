@@ -36,6 +36,7 @@ from typing import Dict, Iterable, List, Optional, Tuple
 import numpy as np
 
 import afd_sweep as sw
+from inference_timing import prefill_kv_segments, streamed_kv_handoff
 
 E_DEFAULT, K_DEFAULT = 128, 8
 GEMM_BAND_TOKENS_PER_EXPERT = 128  # see docs/proposed_ffn_parallelism.md (limitation)
@@ -465,13 +466,14 @@ def study_c6(out: Path = sw.RESULTS / "c6") -> Path:
 # counted from the moment the request is admitted into a batch; there is no queueing before that.
 #
 # * Pool (prefill GPUs + decode units): T_prefill(own prefill batch) + KV wait + one decode step.
-#   The B_P prompts of a prefill batch finish together, and their KV leaves over the prefill GPU's
-#   link one request after another, so request i lands i * h after the prefill (h = alpha + S * KV
-#   bytes per token / bw). The mean wait is (B_P + 1) / 2 * h; the last request waits B_P * h. The
-#   decode unit is modeled always full (decode rate = units * B_D / (O * step)), i.e. it admits a
-#   request as soon as its KV lands (continuous admission). The request then joins a running batch
-#   at mixed contexts, so its first step takes the average step. The wait for the running step to
-#   end (at most one step) is not modeled.
+#   The KV handoff is streamed layer by layer (decision 16, ``kv_handoff_exposed``): the prefill GPU
+#   sends each layer's KV for its whole prefill batch (alpha + B_P * S * KV bytes per token per layer
+#   / bw) as soon as that layer is done, while it computes the next layer. The KV wait is the part
+#   prefill does not hide; every request of the prefill batch has the same wait. The link is taken to
+#   be idle when each prefill batch starts. The decode unit is modeled always full (decode rate =
+#   units * B_D / (O * step)), i.e. it admits a request as soon as its KV lands (continuous
+#   admission). The request then joins a running batch at mixed contexts, so its first step takes the
+#   average step. The wait for the running step to end (at most one step) is not modeled.
 # * Unified (static batches): a GPU prefills its decode batch B in ceil(B / B_P) chunks, then
 #   decodes all of it together, so every request's first token is the batch's decode step 0:
 #   ceil(B / B_P) * T_prefill + step 0. Mean and worst case are the same.
@@ -484,11 +486,11 @@ KV_HANDOFF_SETUPS = ("2P+6D", "2P+3A+3F")
 PREFILL_CANDIDATES = {1024: (4, 8, 16, 24, 32, 48, 64), 32768: (1, 2)}
 
 
-def pool_ttft(t_prefill: float, p_batch: int, handoff: float, step_s: float) -> Dict[str, float]:
-    """TTFT of a pool system (see the note above): mean over the prefill batch, and the last request."""
-    kv_wait = 0.5 * (p_batch + 1) * handoff
-    return {"ttft_s": t_prefill + kv_wait + step_s, "ttft_max_s": t_prefill + p_batch * handoff + step_s,
-            "kv_wait_s": kv_wait, "first_step_ms": step_s * 1e3}
+def pool_ttft(t_prefill: float, kv_wait: float, step_s: float) -> Dict[str, float]:
+    """TTFT of a pool system (see the note above). With the streamed handoff every request of a prefill
+    batch waits the same exposed handoff, so the mean and the last request agree."""
+    ttft = t_prefill + kv_wait + step_s
+    return {"ttft_s": ttft, "ttft_max_s": ttft, "kv_wait_s": kv_wait, "first_step_ms": step_s * 1e3}
 
 
 def unified_ttft(t_fill: float, step0_s: float) -> Dict[str, float]:
@@ -503,7 +505,28 @@ def kv_bytes_per_token(base: sw.Setup) -> float:
     return 2.0 * tc.kv_heads * head_dim * tc.num_layers * float(tc.precision.activations)
 
 
-_PREFILL: Dict[Tuple[sw.Setup, int], Tuple[float, bool]] = {}
+def kv_layer_message_s(base: sw.Setup, prompt: int, batch: int, link: Tuple[float, float]) -> float:
+    """One layer's KV for ``batch`` prompts over ``link`` (bandwidth B/s, latency s): one message."""
+    bw, alpha = link
+    return alpha + batch * prompt * kv_bytes_per_token(base) / sw._timing(base).num_layers / bw
+
+
+def kv_handoff_exposed(base: sw.Setup, prompt: int, chunks: List[int], split: Dict[str, object],
+                       link: Tuple[float, float]) -> float:
+    """Decision 16: the streamed KV handoff's time after prefill ends, for prefill chunks of ``chunks``
+    prompts run one after another on one prefill GPU, each with ``split``'s times (as the chunked
+    prefill time counts every chunk as a full one). Each layer's KV leaves as soon as the layer is
+    done; the link carries one message at a time (inference_timing.streamed_kv_handoff)."""
+    bw, alpha = link
+    per_prompt = prompt * kv_bytes_per_token(base) / sw._timing(base).num_layers
+    segments = []
+    for size in chunks:
+        segments += prefill_kv_segments(split, size * per_prompt)
+    end, landed = streamed_kv_handoff(segments, alpha, bw)
+    return max(0.0, landed - end)
+
+
+_PREFILL: Dict[Tuple[sw.Setup, int], Tuple[float, bool, Dict[str, object]]] = {}
 
 
 def _prefill_key(base: sw.Setup, batch: int) -> Tuple[sw.Setup, int]:
@@ -515,7 +538,7 @@ def prefill_runs(jobs: Iterable[Tuple[sw.Setup, int]], workers: int = 6) -> None
     """Run the missing prefill full runs in parallel and cache them."""
     todo = sorted({_prefill_key(s, b) for s, b in jobs} - set(_PREFILL), key=str)
     for setup, batch, res in sw.full_runs(todo, workers=workers):
-        _PREFILL[(setup, batch)] = (float(res["prefill_s"]), "over_capacity_gib" not in res)
+        _PREFILL[(setup, batch)] = (float(res["prefill_s"]), "over_capacity_gib" not in res, res["prefill_split"])
 
 
 def prefill(base: sw.Setup, batch: int) -> Tuple[float, bool]:
@@ -523,7 +546,15 @@ def prefill(base: sw.Setup, batch: int) -> Tuple[float, bool]:
     key = _prefill_key(base, batch)
     if key not in _PREFILL:
         prefill_runs([key], workers=1)
-    return _PREFILL[key]
+    return _PREFILL[key][:2]
+
+
+def prefill_split(base: sw.Setup, batch: int) -> Dict[str, object]:
+    """The prefill's embedding, per-layer and head times for ``batch`` prompts, from the same full run."""
+    key = _prefill_key(base, batch)
+    if key not in _PREFILL:
+        prefill_runs([key], workers=1)
+    return _PREFILL[key][2]
 
 
 def prefill_batch(base: sw.Setup, candidates: Iterable[int]) -> Tuple[int, float]:
@@ -562,14 +593,14 @@ def pool_system(base: sw.Setup, prompt: int, output: int, prefill_gpus: int, uni
     prefill_rate = prefill_gpus * p_batch / t_prefill
     decode_rate = units * p.batch_total / (output * p.avg_s)
     req = min(prefill_rate, decode_rate)
-    bw, alpha = kv_link
-    handoff = alpha + prompt * kv_bytes_per_token(base) / bw
+    kv_wait = kv_handoff_exposed(base, prompt, [p_batch], prefill_split(base, p_batch), kv_link)
     gpus = prefill_gpus + units * size
     return {"prefill_gpus": prefill_gpus, "decode_unit": name, "units": units, "decode_gpus": units * size,
             "gpus_used": gpus, "prefill_batch": p_batch, "prefill_s": t_prefill, "decode_batch_per_unit": p.batch_total,
             "decode_step_ms": p.avg_s * 1e3, "prefill_req_s": prefill_rate, "decode_req_s": decode_rate,
             "req_s": req, "tok_s": output * req, "tok_s_per_gpu": output * req / 8.0,
-            **pool_ttft(t_prefill, p_batch, handoff, p.avg_s), "kv_handoff_s": handoff, "ms_per_token": p.avg_s * 1e3}
+            **pool_ttft(t_prefill, kv_wait, p.avg_s),
+            "kv_layer_message_s": kv_layer_message_s(base, prompt, p_batch, kv_link), "ms_per_token": p.avg_s * 1e3}
 
 
 def unified_system(base: sw.Setup, prompt: int, output: int, unit: str, p_batch: int, t_prefill: float) -> Dict[str, object]:
@@ -586,7 +617,7 @@ def unified_system(base: sw.Setup, prompt: int, output: int, unit: str, p_batch:
     return {"prefill_gpus": 0, "decode_unit": unit, "units": units, "decode_gpus": 8, "gpus_used": 8,
             "prefill_batch": p_batch, "prefill_s": t_prefill, "decode_batch_per_unit": b, "decode_step_ms": p.avg_s * 1e3,
             "prefill_req_s": "", "decode_req_s": "", "req_s": req, "tok_s": output * req, "tok_s_per_gpu": output * req / 8.0,
-            **unified_ttft(t_fill, p.first_s), "kv_handoff_s": 0.0, "ms_per_token": p.avg_s * 1e3}
+            **unified_ttft(t_fill, p.first_s), "kv_layer_message_s": 0.0, "ms_per_token": p.avg_s * 1e3}
 
 
 def study_c7(out: Path = sw.RESULTS / "c7") -> Path:
@@ -670,9 +701,10 @@ def study_c8(out: Path = sw.RESULTS / "c8") -> Path:
 #   latency (at a given bandwidth) or the bandwidth (at a given latency) where it ends.
 # * G_sys (8 GPUs): system tok/s per GPU of the best split with AFD decode units allowed over the
 #   best split without them (C7's search). It ends where AFD drops out of the best split.
-# * TTFT: a disaggregated setup's mean TTFT against the unified one's. The KV handoff
-#   (alpha + S x KV bytes per token / bw per request) grows with transfer time; the gain ends where
-#   the pool's TTFT reaches the unified TTFT.
+# * TTFT: a disaggregated setup's mean TTFT against the unified one's. The KV handoff, streamed
+#   layer by layer (decision 16), costs nothing while the link sends one layer's KV faster than
+#   prefill computes one layer, then grows with transfer time; the gain ends where the pool's TTFT
+#   reaches the unified TTFT.
 
 QWEN3_MAX_POSITIONS = 40_960  # Qwen3-30B-A3B: 32K prompt + 8K output natively; beyond needs YaRN
 C9_LINK_PROMPTS = (1024, 2048, 32768)
@@ -1030,15 +1062,17 @@ def study_c9(out: Path = sw.RESULTS / "c9") -> Path:
 #
 # * TPOT: mean of the first and last decode steps (the step time is linear in context), as R1's
 #   decode time / O.
-# * TTFT (course definition, as R1 and run_perf.py): prefill as usual on one GPU + the first decode
-#   step, with a static batch: decoding starts when the whole batch is prefilled. A batch larger than
-#   the largest prefill candidate (C9_PREFILL_CANDIDATES) is prefilled in ceil(B / B_P) chunks of B_P,
-#   the largest candidate that fits in memory (the simulator keeps logits for every prompt token), as
-#   in C7's unified. Batches up to the largest candidate are prefilled in one run, as R1 does at
-#   B = 32 (``prefill_fits_one_gpu`` = 0 when that run is over memory).
-# * TTFT with KV handoff: the prefill GPU is a third GPU; each request's KV (alpha + S x KV bytes / bw)
-#   crosses the AFD link after its chunk is prefilled, one request after another, and decoding starts
-#   when the last request's KV has landed.
+# * TTFT (as R1 and run_perf.py; decision 16): prefill + the exposed KV handoff + the first decode
+#   step, with a static batch: decoding starts when the whole batch is prefilled and its KV has
+#   landed. A batch larger than the largest prefill candidate (C9_PREFILL_CANDIDATES) is prefilled in
+#   ceil(B / B_P) chunks of B_P, the largest candidate that fits in memory (the simulator keeps
+#   logits for every prompt token), as in C7's unified. Batches up to the largest candidate are
+#   prefilled in one run, as R1 does at B = 32 (``prefill_fits_one_gpu`` = 0 when that run is over
+#   memory).
+# * AFD is three GPUs, prefill + attention + FFN: the prefill GPU streams each layer's KV to the
+#   attention GPU over the AFD link while it computes the next layer, chunk after chunk
+#   (``kv_handoff_exposed``). One GPU prefills its own batch, with no handoff.
+# * tok/s per GPU counts decode GPUs only (decision 15).
 
 C10_PROMPTS = (1024, 2048, 4096, 8192, 16384, 32768)
 C10_OUTPUTS = (32, 128, 256)
@@ -1065,19 +1099,6 @@ def chunked_prefill(batch: int, p_batch: int, t_p_batch: float, t_small: Optiona
     return chunks * t_p_batch, chunks, batch - (chunks - 1) * p_batch
 
 
-def kv_landed(batch: int, chunks: int, p_batch: int, t_p_batch: float, t_total: float, handoff: float) -> float:
-    """When the last request's KV has crossed the link: requests cross one after another, each as soon
-    as its chunk is prefilled and the link is free."""
-    if chunks == 1:
-        return t_total + batch * handoff
-    link_free, done = 0.0, 0
-    for c in range(math.ceil(batch / p_batch)):
-        size = min(p_batch, batch - done)
-        link_free = max(link_free, (c + 1) * t_p_batch) + size * handoff
-        done += size
-    return link_free
-
-
 def study_c10(out: Path = sw.RESULTS / "c10") -> Path:
     """C10: TTFT and TPOT of the 1A + 1F pair (overlap and no overlap) and of one GPU."""
     plan, jobs = [], []
@@ -1094,12 +1115,16 @@ def study_c10(out: Path = sw.RESULTS / "c10") -> Path:
     for real, prompt, output, base, batches, lim in plan:
         nb = _no_link(base)
         lim_single = bmax(nb.with_(side="both"))
-        kvb = kv_bytes_per_token(nb)
         cands = C9_PREFILL_CANDIDATES[prompt]
         p_batch, t_p = prefill_batch(base, cands)
         for b in batches:
             t_small, fits = prefill(base, b) if b <= cands[-1] else (None, True)
-            t_pre, chunks, _ = chunked_prefill(b, p_batch, t_p, t_small)
+            t_pre, chunks, last = chunked_prefill(b, p_batch, t_p, t_small)
+            # The chunks the prefill GPU runs, and the run whose split prices each of them.
+            if chunks == 1:
+                chunk_sizes, split = [b], prefill_split(base, b)
+            else:
+                chunk_sizes, split = [p_batch] * (chunks - 1) + [last], prefill_split(base, p_batch)
             tag = {"realism": int(real), "prompt": prompt, "output": output, "batch": b,
                    "b_max_attention_gpu": lim, "b_max_single_gpu": lim_single,
                    "prefill_batch": b if chunks == 1 else p_batch, "prefill_chunks": chunks, "prefill_s": t_pre,
@@ -1108,19 +1133,20 @@ def study_c10(out: Path = sw.RESULTS / "c10") -> Path:
                 p = single_gpu(nb, b)
                 rows.append({**tag, "design": "1 GPU", "overlap": "", "bw_GBps": "", "latency_us": "",
                              "tpot_ms": p.avg_s * 1e3, "first_step_ms": p.first_s * 1e3, "last_step_ms": p.last_s * 1e3,
-                             "ttft_s": t_pre + p.first_s, "ttft_with_kv_handoff_s": t_pre + p.first_s,
-                             "kv_handoff_per_request_s": 0.0, "tok_s": b / p.avg_s, "tok_s_per_gpu": b / p.avg_s,
+                             "ttft_s": t_pre + p.first_s, "kv_handoff_exposed_s": 0.0,
+                             "kv_layer_message_s": 0.0, "tok_s": b / p.avg_s, "tok_s_per_gpu": b / p.avg_s,
                              "tA_us": p.parts["tA_us"], "tF_us": p.parts["tF_us"], "tc_us": 0.0})
             for bw, lat in C10_LINKS:
                 s = base.with_(link_bw_GBps=bw, link_latency_us=lat)
-                handoff = lat * 1e-6 + prompt * kvb / (bw * 1e9)
-                landed = kv_landed(b, chunks, p_batch, t_p, t_pre, handoff)
+                link = (bw * 1e9, lat * 1e-6)
+                exposed = kv_handoff_exposed(nb, prompt, chunk_sizes, split, link)
+                message = kv_layer_message_s(nb, prompt, chunk_sizes[0], link)
                 for ov in (False, True):
                     p = afd(s, 1, 1, b, overlap=ov)
                     rows.append({**tag, "design": "AFD 1A+1F", "overlap": int(ov), "bw_GBps": bw, "latency_us": lat,
                                  "tpot_ms": p.avg_s * 1e3, "first_step_ms": p.first_s * 1e3, "last_step_ms": p.last_s * 1e3,
-                                 "ttft_s": t_pre + p.first_s, "ttft_with_kv_handoff_s": landed + p.first_s,
-                                 "kv_handoff_per_request_s": handoff, "tok_s": b / p.avg_s, "tok_s_per_gpu": b / p.avg_s / 2,
+                                 "ttft_s": t_pre + exposed + p.first_s, "kv_handoff_exposed_s": exposed,
+                                 "kv_layer_message_s": message, "tok_s": b / p.avg_s, "tok_s_per_gpu": b / p.avg_s / 2,
                                  "tA_us": p.parts["tA_us"], "tF_us": p.parts["tF_us"], "tc_us": p.parts["tc_us"]})
     return sw.write_csv(rows, out / "pair.csv")
 

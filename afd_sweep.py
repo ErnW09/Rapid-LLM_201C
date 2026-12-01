@@ -325,7 +325,19 @@ _RE = {
     "afd_peak": re.compile(r"AFD (\w+) GPU decode peak: ([0-9.]+) GiB"),
     "warn_peak": re.compile(r"\[WARN\] Peak memory exceeds capacity by ([0-9.]+) GiB"),
     "ttft": re.compile(r"LLM time to first token: ([0-9.eE+-]+)s"),
+    "prefill_split": re.compile(r"^\[prefill\] split: (.*)$"),
+    "kv_handoff": re.compile(r"^\[afd\] kv handoff: .*exposed_s=([0-9.eE+-]+)"),
 }
+
+
+def _prefill_split(fields: Dict[str, str]) -> Dict[str, object]:
+    """The ``[prefill] split`` line as embedding / per-layer list / head (seconds). The line gives the
+    first and last layer and the sum; the AFD studies' models have identical layers, which is checked."""
+    n = int(fields["layers"])
+    first, last, total = (float(fields[k]) for k in ("layer_first_s", "layer_last_s", "layers_sum_s"))
+    if first != last or abs(total - n * first) > 1e-9 * max(1.0, total):
+        raise NotImplementedError(f"prefill layers are not identical: {fields}")
+    return {"embedding": float(fields["embedding_s"]), "layers": [first] * n, "head": float(fields["head_s"])}
 
 
 def parse_run_output(text: str) -> Dict[str, object]:
@@ -361,6 +373,14 @@ def parse_run_output(text: str) -> Dict[str, object]:
         m = _RE["ttft"].search(line)
         if m:
             out["sim_ttft_s"] = float(m.group(1))
+            continue
+        m = _RE["prefill_split"].match(line)
+        if m:
+            out["prefill_split"] = _prefill_split(dict(kv.split("=", 1) for kv in m.group(1).split() if "=" in kv))
+            continue
+        m = _RE["kv_handoff"].match(line)
+        if m:
+            out["kv_handoff_exposed_s"] = float(m.group(1))
     return out
 
 
@@ -463,9 +483,12 @@ def r1_row(setup: Setup, batch: int, res: Dict[str, object]) -> Dict[str, object
     """One R1 row from a parsed full run.
 
     TTFT follows the simulator (``calc_total_inference_time`` in inference_timing.py): prefill emits
-    no token, so the first token comes out of decode step 0, and TTFT = prefill + step 0. The O
+    no token, so the first token comes out of decode step 0. AFD is three GPUs (prefill, attention,
+    FFN; decision 16): the prefill GPU streams each layer's KV to the attention GPU, and TTFT =
+    prefill + the part of that handoff prefill does not hide + step 0. One GPU has no handoff. The O
     decode steps make the O output tokens; ms per token is decode time / O (every step, step 0
-    included), which is also what tok/s is built from.
+    included), which is also what tok/s is built from. tok/s per GPU counts decode GPUs only
+    (decision 15): the prefill GPU's share is a system question (C7, C9).
     """
     steps = res["steps"]
     first = steps[min(steps)]["time_s"]
@@ -475,8 +498,9 @@ def r1_row(setup: Setup, batch: int, res: Dict[str, object]) -> Dict[str, object
         first = float(res["afd"][min(res["afd"])]["step_ms"]) / 1e3
         last = float(res["afd"][max(res["afd"])]["step_ms"]) / 1e3
     avg = res["decode_s"] / setup.output
-    gpus = 1 if setup.side in ("both", "attention", "ffn") else 2
-    ttft = res["prefill_s"] + first
+    gpus = 1 if setup.side in ("both", "attention", "ffn") else 2  # decode GPUs (decision 15)
+    handoff = float(res.get("kv_handoff_exposed_s", 0.0))
+    ttft = res["prefill_s"] + handoff + first
     # run_perf.py prints the same TTFT, rounded to 10 ms.
     if "sim_ttft_s" in res and abs(ttft - res["sim_ttft_s"]) > 0.0051:
         raise RuntimeError(f"TTFT {ttft:.4f} s disagrees with run_perf's {res['sim_ttft_s']} s for {setup}")
@@ -493,6 +517,7 @@ def r1_row(setup: Setup, batch: int, res: Dict[str, object]) -> Dict[str, object
         "gpus": gpus,
         "tok_per_s_per_gpu": batch / avg / gpus,
         "ttft_s": ttft,
+        "kv_handoff_exposed_s": handoff,
         "over_capacity_gib": res.get("over_capacity_gib", 0.0),
         "afd_side_decode_peak_gib": res.get("afd_side_peak_gib", ""),
     }
@@ -540,15 +565,18 @@ def r_tables(out: Path = RESULTS / "r") -> str:
     names = {"both": "Single GPU", "no_overlap": "AFD, no overlap", "overlap": "AFD, overlap",
              "attention": "Attention GPU alone", "ffn": "FFN GPU alone"}
     lines = ["**R1: time per token** (B = 32, prompt 2048, 100 GB/s, 5 µs, stock)", "",
-             "| System | O | Step first / last / avg (ms) | Decode (s) | tok/s | tok/s per GPU | TTFT (s) |",
+             "| System | O | Step first / last / avg (ms) | Decode (s) | tok/s | tok/s per decode GPU | TTFT (s) |",
              "|---|---|---|---|---|---|---|"]
     for side in ("both", "no_overlap", "overlap"):
         for _, r in runs[runs.afd_side == side].sort_values("output").iterrows():
             lines.append(
                 f"| {names[side]} | {r.output} | {r.step_first_ms:.1f} / {r.step_last_ms:.1f} / {r.step_avg_ms:.1f} "
                 f"| {r.decode_s:.2f} | {r.tok_per_s:.0f} | {r.tok_per_s_per_gpu:.0f} | {r.ttft_s:.2f} |")
-    lines += ["", "TTFT = prefill + the first decode step, as `run_perf.py` prints it (the simulator's prefill "
-              "emits no token). Prefill runs on one GPU in every mode, so only the first step differs.",
+    handoff = runs[runs.afd_side.isin(["no_overlap", "overlap"])].kv_handoff_exposed_s.max()
+    lines += ["", "TTFT = prefill + exposed KV handoff + the first decode step, as `run_perf.py` prints it (the "
+              "simulator's prefill emits no token). AFD is three GPUs: a prefill GPU streams each layer's KV to "
+              f"the attention GPU while it computes the next layer; prefill hides all but {handoff * 1e3:.1f} ms "
+              "of it here. The single GPU prefills its own batch. tok/s per decode GPU leaves out the prefill GPU.",
               "", "**R2: per-layer terms, O = 256 (µs per layer; h in ms per step).** The terms are the same "
               "in every side's run; shown from the `both` run.", "",
               "| Decode step | tA (qkv / attn / out_proj / ln1) | tF (router / experts / dispatch + combine / ln2) "

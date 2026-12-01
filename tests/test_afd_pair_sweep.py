@@ -25,24 +25,33 @@ def test_chunked_prefill():
     assert ac.chunked_prefill(48, 24, 2.0, None) == (4.0, 2, 24)
 
 
-def test_kv_landed():
-    # One run: the batch's KV crosses after the prefill, one request after another.
-    assert ac.kv_landed(10, 1, 24, 2.0, 1.5, 0.1) == pytest.approx(1.5 + 1.0)
-    # Chunks of 2 every 1 s, 0.1 s per request: the link keeps up, so the last chunk sets the time.
-    assert ac.kv_landed(6, 3, 2, 1.0, 3.0, 0.1) == pytest.approx(3.0 + 0.2)
-    # A slow link (1 s per request) falls behind the prefill: 1 + 6 x 1 s.
-    assert ac.kv_landed(6, 3, 2, 1.0, 3.0, 1.0) == pytest.approx(7.0)
+def test_kv_handoff_exposed_over_prefill_chunks():
+    # Decision 16: chunk after chunk on one prefill GPU, each layer's KV sent as soon as it is done.
+    base, prompt, L = sw.Setup(), 2048, 48
+    split = {"embedding": 0.001, "layers": [0.05] * L, "head": 0.002}
+    per_seq = prompt * ac.kv_bytes_per_token(base) / L  # one sequence's KV for one layer, bytes
+    chunk_end = 0.001 + L * 0.05 + 0.002  # one chunk's prefill: embedding + 48 layers + head
+    # Fast link (3 ms per 4-sequence message, 1.5 ms for the last chunk's 2): the link keeps up, and
+    # the last message (1.5 ms) hides behind the last head (2 ms).
+    fast = (per_seq * 4 / 0.003, 0.0)
+    assert ac.kv_handoff_exposed(base, prompt, [4, 4, 2], split, fast) == pytest.approx(0.0, abs=1e-12)
+    # A 4 ms last message shows for 4 - 2 = 2 ms past the head.
+    assert ac.kv_handoff_exposed(base, prompt, [2], split, (per_seq * 2 / 0.004, 0.0)) == pytest.approx(0.002)
+    # Slow link (K = 0.2 s > tau): busy from the first layer on, so it lands at e + tau + 96 x K.
+    K = 0.2
+    exposed = ac.kv_handoff_exposed(base, prompt, [4, 4], split, (per_seq * 4 / K, 0.0))
+    assert exposed == pytest.approx(0.001 + 0.05 + 2 * L * K - 2 * chunk_end, rel=1e-12)
 
 
 @pytest.mark.parametrize("output", [128, 256])
 @pytest.mark.parametrize("overlap", [False, True])
 def test_pair_terms_reproduce_r1(output, overlap):
-    """TPOT (mean of first and last step) and TTFT (R1's prefill + first step) at the required point."""
+    """TPOT (mean of first and last step) and TTFT (R1's prefill + exposed KV handoff + first step)."""
     r1 = pd.read_csv(R1)
     r = r1[(r1.output == output) & (r1.afd_side == ("overlap" if overlap else "no_overlap"))].iloc[0]
     p = ac.afd(sw.Setup(output=output), 1, 1, 32, overlap=overlap)
     assert p.avg_s * 1e3 == pytest.approx(r.step_avg_ms, rel=2e-3)
-    assert r.prefill_s + p.first_s == pytest.approx(r.ttft_s, rel=1e-6)
+    assert r.prefill_s + r.kv_handoff_exposed_s + p.first_s == pytest.approx(r.ttft_s, rel=1e-6)
 
 
 @pytest.mark.skipif(not C10.exists(), reason="run `python afd_compose.py c10` first")
@@ -56,4 +65,4 @@ def test_c10_csv_matches_r1_at_the_required_point():
             r = r1[(r1.output == output) & (r1.afd_side == side)].iloc[0]
             assert row.ttft_s == pytest.approx(r.ttft_s, rel=1e-6)
             assert row.tpot_ms == pytest.approx(r.step_avg_ms, rel=2e-3)
-            assert row.ttft_with_kv_handoff_s > row.ttft_s
+            assert row.kv_handoff_exposed_s == pytest.approx(r.kv_handoff_exposed_s, abs=1e-9)

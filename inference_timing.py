@@ -49,6 +49,45 @@ def convert_prefix(value: float) -> float:
         scaled_value = value * (1000 ** index)
         return f"{scaled_value:.2f}{prefixes[index]}"
 
+
+# Project 1 (AFD): sides whose TTFT includes the prefill GPU's KV handoff (decision 16).
+AFD_KV_HANDOFF_SIDES = ("no_overlap", "overlap")
+
+
+def streamed_kv_handoff(
+    segments: List[Tuple[float, float]], latency_s: float, bw_bytes_per_s: float
+) -> Tuple[float, float]:
+    """Project 1 (AFD, decision 16): KV streamed layer by layer from the prefill GPU to the attention GPU.
+
+    ``segments`` is the prefill GPU's work in order: (compute seconds, KV bytes sent when that compute
+    ends), 0 bytes for work that sends nothing (embedding, output head). The link carries one message
+    at a time, in order; a message starts when its layer is done and the link is free, and holds the
+    link for latency + bytes / bandwidth. Returns (prefill end, when the last KV message has landed).
+    With uniform layers (time tau, message K) the last message lands at
+    e + tau + (L - 1) * max(tau, K) + K.
+    """
+    t, link_free = 0.0, 0.0
+    for compute_s, nbytes in segments:
+        t += compute_s
+        if nbytes > 0:
+            link_free = max(t, link_free) + latency_s + nbytes / bw_bytes_per_s
+    return t, max(t, link_free)
+
+
+def prefill_kv_segments(prefill_split: Mapping[str, object], kv_bytes_per_layer: float) -> List[Tuple[float, float]]:
+    """Segments for streamed_kv_handoff from a prefill split (embedding, per-layer times, head)."""
+    layers = [(float(t), float(kv_bytes_per_layer)) for t in prefill_split["layers"]]
+    return [(float(prefill_split["embedding"]), 0.0)] + layers + [(float(prefill_split["head"]), 0.0)]
+
+
+def kv_handoff_exposed(
+    prefill_split: Mapping[str, object], kv_bytes_per_layer: float, latency_s: float, bw_bytes_per_s: float
+) -> float:
+    """Seconds the streamed KV handoff adds after prefill ends (0 when prefill hides it)."""
+    end, landed = streamed_kv_handoff(prefill_kv_segments(prefill_split, kv_bytes_per_layer), latency_s, bw_bytes_per_s)
+    return max(0.0, landed - end)
+
+
 class TimeCalculationLLMInference(TimeCalculationLLM):
     """Inference-specialized facade for ``TimeCalculationLLM``."""
 
@@ -58,6 +97,9 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
         # Project 1 (AFD, P4): per-layer decode terms from the last
         # _build_decode_transformer_results call, keyed "dense" / "moe". See afd_breakdown_line.
         self.afd_breakdown: Dict[str, Dict[str, float]] = {}
+        # Project 1 (AFD, decision 16): the prefill's embedding, per-layer and head times (seconds),
+        # set by calc_time, for the streamed KV handoff.
+        self.prefill_split: Optional[Dict[str, object]] = None
 
     def _build_decode_transformer_results(
         self,
@@ -870,6 +912,20 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
                     use_moe_override=True,
                 )
 
+            # Project 1 (AFD, decision 16): the prefill split, in layer order, for the streamed KV
+            # handoff. The prefill graph takes the embedding and the head from the dense breakdown.
+            mask = list(getattr(self, "moe_layer_mask", []) or [])
+            if moe_node_breakdown is None or len(mask) != int(self.num_layers):
+                mask = [moe_node_breakdown is not None] * int(self.num_layers)
+            self.prefill_split = {
+                "embedding": float(node_breakdown.get("embedding_f", 0.0)),
+                "layers": [
+                    float((moe_node_breakdown if is_moe else node_breakdown)["transformer_time_f"])
+                    for is_moe in mask
+                ],
+                "head": float(node_breakdown.get("linear_softmax_f", 0.0)),
+            }
+
             output_act_bytes = batch_size * prefill_len * hidden_dim * self.precision_bytes
             total_energy = self.calc_energy(transformer_timings, output_act_bytes)
 
@@ -1188,6 +1244,35 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
         decode_len = self.model.decode_len
         num_layers = self.num_layers
 
+        # Project 1 (AFD, decision 16): AFD is three GPUs, prefill + attention + FFN. The prefill GPU
+        # streams each layer's KV to the attention GPU as soon as that layer is done; decode step 0
+        # starts when prefill has ended and the last layer's KV has landed. Only the part of the
+        # handoff that prefill does not hide is added (to TTFT and to the total).
+        afd_side = self.project_param.get("afd_side")
+        kv_handoff_exposed_s = 0.0
+        if "afd_side" in self.project_param and self.prefill_split is not None:
+            split = self.prefill_split
+            layers = split["layers"]
+            print(
+                f"[prefill] split: embedding_s={split['embedding']:.9e} layers={len(layers)} "
+                f"layer_first_s={layers[0]:.9e} layer_last_s={layers[-1]:.9e} "
+                f"layers_sum_s={sum(layers):.9e} head_s={split['head']:.9e}"
+            )
+        if afd_side in AFD_KV_HANDOFF_SIDES and self.prefill_split is not None and prefill_len > 0:
+            kv_bytes_per_layer = token_bytes * prefill_len
+            lat = self.project_param.get("afd_link_latency_us", 5) * 1e-6
+            bw = self.project_param.get("afd_link_bw_GBps", 100) * 1e9
+            if kv_bytes_per_layer > 0:
+                kv_handoff_exposed_s = kv_handoff_exposed(self.prefill_split, kv_bytes_per_layer, lat, bw)
+            print(
+                f"[afd] kv handoff: streamed per layer, layers={len(self.prefill_split['layers'])} "
+                f"bytes_per_layer={int(kv_bytes_per_layer)} "
+                f"per_layer_s={(lat + kv_bytes_per_layer / bw) if kv_bytes_per_layer > 0 else 0.0:.9e} "
+                f"exposed_s={kv_handoff_exposed_s:.9e}"
+            )
+        time_to_first_token += kv_handoff_exposed_s
+        total_time += kv_handoff_exposed_s
+
         prefill_store_bytes = token_bytes * prefill_len * num_layers
         decode_store_bytes = token_bytes * decode_len * num_layers
         decode_fetch_bytes = token_bytes * num_layers * (
@@ -1238,6 +1323,7 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
             "decode_time": decode_time,
             "total_inference_time": total_time,
             "time_to_first_token": time_to_first_token,
+            "kv_handoff_exposed_s": kv_handoff_exposed_s,
             "kv_cache_prefill_store_bytes": prefill_store_bytes,
             "kv_cache_decode_store_bytes": decode_store_bytes,
             "kv_cache_decode_fetch_bytes": decode_fetch_bytes,
