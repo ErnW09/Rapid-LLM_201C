@@ -856,13 +856,17 @@ def _pair(f, design, ov, link):
     return d
 
 
-def _pair_figure(metric, ylabel, name, title):
+PAIR_LINKS = [(25.0, 20.0), (25.0, 1.0), (100.0, 5.0), (400.0, 20.0), (400.0, 1.0)]
+# TPOT's link axis also reaches down to 0.1 GB/s (at 20 µs), where the transfer stops hiding.
+PAIR_TPOT_LINKS = [(0.1, 20.0), (0.25, 20.0), (0.5, 20.0), (1.0, 20.0), (2.5, 20.0), (10.0, 20.0)] + PAIR_LINKS
+
+
+def _pair_figure(metric, ylabel, name, title, links=PAIR_LINKS):
     """One row of three panels for ``metric``: against batch, prompt and link (other inputs at the
     required point: prompt 2048, output 128, batch 32, 100 GB/s / 5 µs). Realism on."""
     f = pd.read_csv(HERE / "c10" / "pair.csv")
     f = f[f.realism == 1]
     pb = PAIR_BASE
-    links = [(25.0, 20.0), (25.0, 1.0), (100.0, 5.0), (400.0, 20.0), (400.0, 1.0)]
     with plt.rc_context(SLIDE_RC):
         fig, axes = plt.subplots(1, 3, figsize=(15, 4.4))
         for label, design, ov, color, style, marker in PAIR_SERIES:
@@ -907,8 +911,12 @@ def _pair_figure(metric, ylabel, name, title):
                 ax.text(0.98, 0.3 if ax is axes[1] else 0.04,
                         f"the three designs overlap: they share\nthe prefill and differ by ≤ {spread:.0f} ms\n(the first decode step)",
                         transform=ax.transAxes, ha="right", va="bottom", fontsize=8, color=INK2)
-        axes[2].set_xticks(range(len(links)), [f"{bw:g} GB/s\n{lat:g} µs" for bw, lat in links])
-        axes[2].set_xlabel(f"link (prompt {pb['prompt'] // 1024}K, batch {pb['batch']})")
+        if len(links) > len(PAIR_LINKS):  # many links: bandwidth in GB/s on the axis label, to fit the ticks
+            axes[2].set_xticks(range(len(links)), [f"{bw:g}\n{lat:g} µs" for bw, lat in links], fontsize=8)
+            axes[2].set_xlabel(f"link: GB/s, latency (prompt {pb['prompt'] // 1024}K, batch {pb['batch']})")
+        else:
+            axes[2].set_xticks(range(len(links)), [f"{bw:g} GB/s\n{lat:g} µs" for bw, lat in links])
+            axes[2].set_xlabel(f"link (prompt {pb['prompt'] // 1024}K, batch {pb['batch']})")
         for ax in axes:
             ax.set_ylabel(ylabel)
             if metric == "ttft_s":
@@ -991,7 +999,7 @@ def fig_pair_throughput():
 
 
 def fig_pair_tpot():
-    _pair_figure("tpot_ms", "TPOT (ms per output token)", "pair_tpot.png", "TPOT")
+    _pair_figure("tpot_ms", "TPOT (ms per output token)", "pair_tpot.png", "TPOT", links=PAIR_TPOT_LINKS)
 
 
 def fig_pair_ttft():

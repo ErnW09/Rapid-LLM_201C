@@ -304,9 +304,10 @@ on the same 8 GPUs?
 ### 12. The 1A + 1F pair: TTFT and TPOT, with and without overlap (C10)
 
 `results/c10/pair.csv` sweeps batch (1 up to the attention GPU's limit, with one GPU's limit on the
-grid too), prompt (1K–32K), output (32, 128, 256) and five links (the slide's four and 100 GB/s /
-5 µs), stock and realism, next to one GPU at the same batch. Figures: `results/figures/pair_tpot.png`,
-`pair_ttft.png`, `pair_throughput.png`.
+grid too), prompt (1K–32K), output (32, 128, 256) and eleven links (the slide's four, 100 GB/s /
+5 µs, and 0.1–10 GB/s at 20 µs), stock and realism, next to one GPU at the same batch. Figures:
+`results/figures/pair_tpot.png` (its link axis reaches 0.1 GB/s: with overlap the transfer stays
+hidden down to 0.25 GB/s at batch 32), `pair_ttft.png`, `pair_throughput.png`.
 - **TPOT** = mean of the first and last decode steps (R1's decode time / O).
 - **TTFT** = prefill on one GPU + the first decode step (R1's definition), with a static batch. A
   batch above the largest prefill candidate is prefilled in chunks of the largest batch that fits.

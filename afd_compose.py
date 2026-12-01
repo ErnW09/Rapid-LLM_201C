@@ -1043,7 +1043,9 @@ def study_c9(out: Path = sw.RESULTS / "c9") -> Path:
 C10_PROMPTS = (1024, 2048, 4096, 8192, 16384, 32768)
 C10_OUTPUTS = (32, 128, 256)
 C10_BATCHES = (1, 8, 32, 64, 128, 256, 512)
-C10_LINKS = ((25.0, 20.0), (25.0, 1.0), (100.0, 5.0), (400.0, 20.0), (400.0, 1.0))  # slide's four + required
+# Slower links at 20 µs (where the transfer stops hiding behind compute), then the slide's four + required.
+C10_LOW_LINKS = ((0.1, 20.0), (0.25, 20.0), (0.5, 20.0), (1.0, 20.0), (2.5, 20.0), (10.0, 20.0))
+C10_LINKS = C10_LOW_LINKS + ((25.0, 20.0), (25.0, 1.0), (100.0, 5.0), (400.0, 20.0), (400.0, 1.0))
 
 
 def c10_batches(base: sw.Setup) -> Tuple[List[int], int]:
