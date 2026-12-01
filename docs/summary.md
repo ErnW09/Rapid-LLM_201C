@@ -205,6 +205,137 @@ against real engines at production scale, which we don't model.
   the FFN side stays fixed, consistent with C2.
 - **DistServe** finds the KV handoff negligible on NVLink/InfiniBand, as C7 does for throughput.
 
+### 11. Where the gain ends as transfer time or prompt length grows (C9)
+
+The slide's grid (25 / 400 GB/s, 1 / 20 µs, S = 1K / 32K) has two points per axis and no crossover
+inside it, so C9 sweeps past it and finds each end by bisection (`results/c9/*_ends.csv`). Gain is
+measured three ways:
+- **G_dec, decode pool:** tok/s per GPU of one AFD pair over one ordinary GPU, each at its largest
+  batch. This is what 2P+3A+3F's decode pool gains over 2P+6D's, GPU for GPU.
+- **G_sys, 8 GPUs:** the best split with AFD units allowed over the best split without them.
+- **TTFT:** a disaggregated setup against unified.
+
+**Transfer time (G_dec, realism on).** The pair depends on the link only through the one-way
+per-layer transfer tc = α + B·H·2 B / bw:
+
+| S, O | Gain on a free link | Overlap: tc where the gain ends | = latency at 25 GB/s | = bandwidth at 20 µs |
+|---|---|---|---|---|
+| 1K, 128 | 1.27 | 2.12 ms | 2.0 ms | 1.4 GB/s |
+| 2K, 128 | 1.39 | 1.93 ms | 1.9 ms | 0.83 GB/s |
+| 32K, 128 | 1.16 | 1.20 ms | 1.2 ms | 0.09 GB/s |
+
+- **With overlap, the gain ends only when tc approaches tA** (1.0–1.75 ms per layer). The slide's
+  slowest link gives tc ≈ 140 µs at 1K (B = 729) and 24 µs at 32K (B = 25), so the end is 15–50×
+  beyond the grid.
+- **Without overlap there is no gain to end** with the realism switches on: 0.75–0.93 even on a free
+  link. Stock (launch-bound FFN), no overlap gains 1.27–1.49 and ends at tc ≈ 0.6–1.0 ms.
+- O = 32 differs from O = 128 by 0.04 or less in gain.
+
+**Prompt length (G_dec, realism on, overlap; the link does not matter here).**
+
+| S | 1K | 4K | 8K | 16K | 32K | 48K | 64K | 96K | 120K |
+|---|---|---|---|---|---|---|---|---|---|
+| Gain (O = 128) | 1.27 | 1.52 | 1.52 | 1.34 | 1.16 | 1.03 | 1.06 | 1.00 | 0.88 |
+| Attention GPU / one GPU batch | 729 / 218 | 199 / 59 | 101 / 30 | 51 / 15 | 25 / 7 | 17 / 5 | 12 / 3 | 8 / 2 | 6 / 2 |
+
+- **The gain peaks at 4–8K and ends near S ≈ 93K** (about 95,600 tokens, interpolated; K = 1,024
+  throughout). That is past Qwen3-30B-A3B's
+  40,960 native positions, so inside the native context it shrinks but never ends. By 48K it is
+  only 1.03.
+- **Why it shrinks:** the attention GPU always holds 3–4× the sequences, but at long context
+  its step is KV-read bound (tA ≈ 1.0 ms per layer against tF ≈ 0.3–0.6 ms), so the FFN GPU idles.
+  The single GPU at 2–7 sequences touches few experts and gets cheaper.
+- **The curve is jagged past 32K** because the batches are small integers (64K: 12 / 3).
+- Without overlap (realism) it never gains at any S. Stock still gains at 120K (1.69 with overlap),
+  because the launch-bound FFN is a fixed cost that the larger batch amortizes.
+
+**On 8 GPUs (realism on).**
+- **G_sys:** AFD enters the best split only at S = 1K, O = 128, with overlap (5 prefill + AFD 2:1,
+  1.15× over 4 prefill + 2 × TP2). That ends at α ≈ 1.7 ms (25 GB/s) or 1.9 ms (400 GB/s), or below
+  about 3.1 GB/s. At every other grid point the system is prefill-bound and AFD never helps.
+- **TTFT:** disaggregation beats unified static batches by 4.7–7.0× on a free link. The KV handoff
+  only erases that below about 0.4 GB/s at 1K or 0.085 GB/s at 32K, or at latencies of 50 ms or
+  more per transfer. No realistic link ends it; the unified side's static batching is what it
+  is measured against.
+
+**The three named splits against the prompt length (8 GPUs, realism on, O = 128, 25 GB/s / 20 µs;
+`results/c9/system_prompt.csv`, S = 1K–32K).**
+
+| S | 1K | 2K | 4K | 8K | 16K | 32K |
+|---|---|---|---|---|---|---|
+| Unified, tok/s per GPU | 1,776 | 906 | 410 | 167 | 60 | 18.6 |
+| P/D = 3 pools, tok/s per GPU | 977 | 421 | 165 | 57 | 17.9 | 5.1 |
+| Unified TTFT / P/D TTFT (s) | 7.9 / 1.7 | 9.2 / 2.0 | 11.7 / 2.5 | 16.8 / 3.5 | 26.9 / 5.5 | 44.1 / 6.5 |
+| Decode capacity, 3 pools ÷ P/D (overlap) | 1.27 | 1.39 | 1.52 | 1.52 | 1.34 | 1.16 |
+
+- **P/D and three pools deliver the same throughput at every S.** Both are limited by their 2 prefill
+  GPUs, which supply 2–30× fewer requests than either decode pool can take. AFD's benefit is decode
+  capacity (last row), which only reaches throughput when prefill has headroom, as in the best
+  split at 1K–2K (5 prefill GPUs + AFD 2:1).
+- **Unified has the highest throughput and the worst TTFT** (static batches). Three pools pays for its
+  larger decode batch with TPOT: 81 ms against P/D's 61 ms at 1K (overlap), 129 ms without overlap.
+
+**The 4-graph story for the slides** (`results/figures/story_*.png`; realism on, output 128 unless
+stated). Does disaggregation increase memory capacity, improve latency, and turn that into throughput
+on the same 8 GPUs?
+1. `story_1_max_batch.png`: largest decode batch per worker (one GPU, or one A/F pair). An A/F pair
+   holds 729 against 218 at 1K and 25 against 7 at 32K (3.3–3.6×), because the attention GPU keeps
+   3.1 GB of weights instead of 61 GB. Sequences in flight: 2,187 (3 pairs) against 1,744 (unified)
+   and 1,308 (P/D) at 1K.
+2. `story_2_tpot.png`: TPOT on the slide's four links at one batch every worker can hold (218 at 1K,
+   7 at 32K; `results/c9/tpot.csv`). Perfect overlap cuts TPOT about 45% (34.0 against 61.4 ms at
+   1K); without overlap the link adds 0.3–9%. Unified and P/D decode alike.
+3. `story_3_ttft.png`: modeled TTFT, excluding queueing, split into prefill, KV handoff and the first
+   decode step. Disaggregation cuts TTFT 4.4–7.0× against unified's static batches; the KV handoff
+   adds at most 0.13 s at 25 GB/s.
+4. `story_4_throughput.png`: system tok/s on 8 GPUs and the speedup over unified, slow and fast link.
+   P/D and three pools tie at 0.26–0.55× of unified, limited by their 2 prefill GPUs. The best split
+   found beats unified only at 1K / 128 (1.27×, 5 prefill + AFD 2:1).
+
+**Other slide figures** (`results/figures/slide_*.png`, from `results/plot.py`):
+- `slide_splits_capacity.png` (**recommended**): each pool's capacity against S, and the decode-capacity
+  ratio from 1K to 120K. It shows the benefit (up to 1.52×), why it does not reach throughput (the
+  prefill line), and where it ends (S ≈ 93K).
+- `slide_splits_vs_link.png`: TTFT and the decode-capacity ratio against bandwidth, with where each gain
+  ends (0.4 GB/s for TTFT, 1.4 GB/s for AFD's decode gain) next to the slide's 25–400 GB/s range.
+- `slide_splits_scorecard.png`: throughput, TTFT, TPOT and decode batch for the three splits at 1K and 32K.
+- `slide_splits_vs_prompt.png`: throughput, TTFT and TPOT against S.
+
+### 12. The 1A + 1F pair: TTFT and TPOT, with and without overlap (C10)
+
+`results/c10/pair.csv` sweeps batch (1 up to the attention GPU's limit, with one GPU's limit on the
+grid too), prompt (1K–32K), output (32, 128, 256) and five links (the slide's four and 100 GB/s /
+5 µs), stock and realism, next to one GPU at the same batch. Figures: `results/figures/pair_tpot.png`,
+`pair_ttft.png`, `pair_throughput.png`.
+- **TPOT** = mean of the first and last decode steps (R1's decode time / O).
+- **TTFT** = prefill on one GPU + the first decode step (R1's definition), with a static batch. A
+  batch above the largest prefill candidate is prefilled in chunks of the largest batch that fits.
+  `ttft_with_kv_handoff_s` adds a third prefill GPU whose KV crosses the AFD link request by request.
+- At the required point the CSV reproduces R1 (tests/test_afd_pair_sweep.py).
+
+Realism on, prompt 2K, output 128, 100 GB/s / 5 µs:
+
+| Batch | 1 | 8 | 32 | 64 | 128 | 256 | 386 (limit) |
+|---|---|---|---|---|---|---|---|
+| TPOT, 1 GPU (ms) | 11.4 | 22.2 | 39.3 | 47.3 | — | — | — |
+| TPOT, AFD no overlap (ms) | 11.9 | 22.8 | 39.9 | 48.0 | 59.4 | 80.6 | 102.8 |
+| TPOT, AFD overlap (ms) | 6.5 | 16.3 | 29.6 | 32.8 | 33.8 | 45.6 | 67.0 |
+| TTFT, all three (s) | 0.13–0.14 | 0.65 | 2.44–2.45 | 5.5 | 11.0 | 20.1 | 31.1 |
+
+- **TTFT is the same for all three designs** to within one decode step (≤ 36 ms): prefill dominates
+  and runs on one GPU in every design. It grows with batch (prefill chunks) and prompt. The KV
+  handoff adds 0.06 s at 100 GB/s and 0.26 s at 25 GB/s for batch 32 at 2K.
+- **TPOT: overlap is 25–43% below one GPU at the same batch; no overlap is 1–4% above it.** With
+  overlap the step is the slower of attention and FFN: FFN-bound and flat (29.6 ms) from 1K to 8K at
+  batch 32, attention-bound past that. The link moves only the no-overlap line (39.4–41.7 ms).
+- One GPU stops at its memory limit (115 sequences at 2K); the pair continues to 386.
+- **AFD's benefit is throughput per GPU at its larger batch** (`pair_throughput.png`). At each
+  design's largest batch (2K): one GPU 2,068 tok/s per GPU (B = 115, 55.6 ms); AFD with overlap
+  2,880 (B = 386, 67.0 ms, 1.39×); AFD without overlap 1,877 (0.91×, it loses). With overlap the
+  pair stays ahead at every prompt from 1K to 32K, and the link does not change it (it hides behind
+  compute); without overlap it is behind everywhere. At a batch one GPU can also hold, the pair has
+  lower TPOT but uses twice the GPUs, so it has less throughput per GPU.
+
 ## Limitations (documented, not changed)
 
 - **Decode attention is priced as many small GEMMs,** at 1.2–2.0× its KV-read time. This penalizes
@@ -224,11 +355,19 @@ against real engines at production scale, which we don't model.
 
 ## Reproduce
 
+One script rebuilds everything: the required evaluation (R1–R3), V1, V2, every case study (C1–C9,
+each with the realism switches off and on), and the figures.
+
 ```bash
-uv sync                                   # Python 3.12
-uv run python -m pytest tests/ -q         # about 7 s
-uv run python afd_sweep.py r              # R1-R3 (10 full runs, about 40 s), then v1, v2
-uv run python afd_sweep.py v1 && uv run python afd_sweep.py v2
-uv run python afd_compose.py all          # C1-C3, m:n, C5-C8 (C7 runs prefills, about 10 min)
-uv sync --group plots && uv run --group plots python results/plot.py   # figures -> results/figures/
+uv sync --group plots                     # Python 3.12; matplotlib only for the figures
+uv run python -m pytest tests/ -q         # about 15 s
+uv run python run_all.py                  # everything, in order (about 10 min; C10, C9, C7 and R are most of it)
+uv run python run_all.py --list           # the steps: r v1 v2 c1 c2 c3 mn c5 c6 c7 c8 c9 plots
+uv run python run_all.py --only c7 c9     # a subset (always run in the order above)
+uv run python run_all.py --skip plots     # everything but the figures
 ```
+
+The runner prints a summary with each step's status and time, and exits non-zero if a step fails
+(`--keep-going` runs the rest anyway). Without matplotlib the plots step is skipped, not failed. The
+single-study commands still work: `afd_sweep.py r|v1|v2`, `afd_compose.py c1 … c9|all`,
+`results/plot.py`.
