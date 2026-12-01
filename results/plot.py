@@ -866,10 +866,19 @@ PAIR_LATENCY_STYLES = ((1.0, "-"), (10.0, "--"), (20.0, ":"))
 
 
 def _pair(f, design, ov, link):
+    """``design``'s rows (``ov``: AFD's overlap) at ``link``, for designs that use the link."""
     d = f[f.design == design]
     if ov is not None:
-        d = d[(d.overlap == ov) & (d.bw_GBps == link[0]) & (d.latency_us == link[1])]
+        d = d[d.overlap == ov]
+    if d.bw_GBps.notna().any():  # one GPU has no link
+        d = d[(d.bw_GBps == link[0]) & (d.latency_us == link[1])]
     return d
+
+
+def _linked(g, design, ov):
+    """``design``'s rows on every swept link (``ov``: AFD's overlap, None for others)."""
+    d = g[g.design == design]
+    return d if ov is None else d[d.overlap == ov]
 
 
 def _pair_at_limit(d, design):
@@ -921,23 +930,25 @@ def _label_ends(ax, d_by_series, metric):
 
 
 def _flat(ax, g, metric, xs):
-    """Designs with no AFD link (one GPU, DP attention + EP2): a flat line across ``xs``."""
+    """Designs with no link (one GPU): a flat line across ``xs``."""
     for label, design, ov, color, _, marker in PAIR_SERIES:
-        if ov is None and not g[g.design == design].empty:
+        d = g[g.design == design]
+        if not d.empty and d.bw_GBps.isna().all():
             y = float(g[g.design == design][metric].iloc[0])
             ax.plot([xs[0], xs[-1]], [y, y], "-", color=color, label=label)
 
 
 def _pair_link_panel(ax, g, metric, pb, where, note=False, others="left panels"):
     """``metric`` against link bandwidth (log), one line per latency. ``g``: the rows to draw (one batch
-    per design). Designs without the AFD link are flat. Stars: the required link of the left panels."""
+    per design). The AFD pair and DP attention + EP2 use the same link; one GPU has none, so it is
+    flat. Stars: the required link of the left panels."""
     afd = g[g.design == "AFD 1A+1F"]
     bws = sorted(afd[afd.latency_us.isin([lat for lat, _ in PAIR_LATENCY_STYLES])].bw_GBps.unique())
     _flat(ax, g, metric, bws)
     for label, design, ov, color, _, marker in PAIR_SERIES:
-        if ov is None:
+        d = _linked(g, design, ov)
+        if d.bw_GBps.isna().all():
             continue
-        d = afd[afd.overlap == ov]
         for lat, style in PAIR_LATENCY_STYLES:
             s = d[d.latency_us == lat].sort_values("bw_GBps")
             ax.plot(s.bw_GBps, s[metric], style, color=color, marker=marker, markersize=3)
@@ -971,9 +982,10 @@ def _pair_latency_panel(ax, g, metric, pb, where):
     lats = sorted(afd.latency_us.unique())
     _flat(ax, g, metric, lats)
     for label, design, ov, color, style, marker in PAIR_SERIES:
-        if ov is None:
+        d = _linked(g, design, ov)
+        if d.bw_GBps.isna().all():
             continue
-        d = afd[afd.overlap == ov].sort_values("latency_us")
+        d = d[d.bw_GBps == bw].sort_values("latency_us")
         ax.plot(d.latency_us, d[metric], style, color=color, marker=marker, markersize=3, label=label)
         req = d[d.latency_us == pb["link"][1]]
         ax.plot(req.latency_us, req[metric], "*", color=color, markersize=11, markeredgecolor="white", zorder=5)

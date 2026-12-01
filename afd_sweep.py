@@ -95,6 +95,9 @@ class Setup:
     tp: Optional[int] = None
     pp: Optional[int] = None
     moe_dp: Optional[int] = None
+    # The hardware's expert-parallel link (DP attention + EP all-to-all), GB/s and µs; None keeps the YAML's.
+    ep_bw_GBps: Optional[float] = None
+    ep_latency_us: Optional[float] = None
 
     def __post_init__(self):
         # Accept a dict of switches; store a sorted tuple so Setup stays hashable (it keys caches).
@@ -150,8 +153,35 @@ def _path(key_or_path: str, table: Dict[str, str]) -> Path:
     return p if p.is_absolute() else ROOT / p
 
 
+def _hw_with_overrides(setup: Setup) -> Optional[Dict[str, object]]:
+    """The hardware YAML as a dict with this setup's overrides, or None when it has none."""
+    if all(v is None for v in (setup.tp, setup.pp, setup.moe_dp, setup.ep_bw_GBps, setup.ep_latency_us)):
+        return None
+    with open(_path(setup.hw, HARDWARE)) as f:
+        hw = yaml.safe_load(f)
+    par = hw["parallelism"]
+    if setup.tp is not None:
+        par["tp"] = int(setup.tp)
+    if setup.pp is not None:
+        par["pp"] = int(setup.pp)
+    if setup.moe_dp is not None:
+        par["inference"]["moe_dp"] = int(setup.moe_dp)
+    for dim in hw["network"]["dimensions"]:
+        if "ep" in dim.get("parallelisms", []):
+            if setup.ep_bw_GBps is not None:
+                dim["topology"]["bandwidth"] = float(setup.ep_bw_GBps) * 1e9  # bytes/s (a number, not "GB")
+            if setup.ep_latency_us is not None:
+                dim["topology"]["latency"] = float(setup.ep_latency_us) * 1e-6
+    return hw
+
+
 def _load_configs(setup: Setup, batch: int):
-    hw = config.parse_config(str(_path(setup.hw, HARDWARE)), config_type="hardware")
+    hw_path = _path(setup.hw, HARDWARE)
+    if setup.ep_bw_GBps is not None or setup.ep_latency_us is not None:
+        hw_path = Path(tempfile.mkdtemp(prefix="afd_hw_")) / "hardware.yaml"
+        with open(hw_path, "w") as f:
+            yaml.safe_dump(_hw_with_overrides(setup), f, sort_keys=False)
+    hw = config.parse_config(str(hw_path), config_type="hardware")
     model = config.parse_config(str(_path(setup.model, MODELS)), config_type="LLM")
     mc = model.model_config
     mc.global_batch_size = int(batch)
@@ -396,16 +426,8 @@ def _write_yaml_overrides(setup: Setup, batch: int, workdir: Path) -> Tuple[Path
     with open(model_path, "w") as f:
         yaml.safe_dump(model, f, sort_keys=False)
     hw_path = _path(setup.hw, HARDWARE)
-    if any(v is not None for v in (setup.tp, setup.pp, setup.moe_dp)):
-        with open(hw_path) as f:
-            hw = yaml.safe_load(f)
-        par = hw["parallelism"]
-        if setup.tp is not None:
-            par["tp"] = int(setup.tp)
-        if setup.pp is not None:
-            par["pp"] = int(setup.pp)
-        if setup.moe_dp is not None:
-            par["inference"]["moe_dp"] = int(setup.moe_dp)
+    hw = _hw_with_overrides(setup)
+    if hw is not None:
         hw_path = workdir / "hardware.yaml"
         with open(hw_path, "w") as f:
             yaml.safe_dump(hw, f, sort_keys=False)

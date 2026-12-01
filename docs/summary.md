@@ -329,8 +329,10 @@ grid too), prompt (1K–32K), output (32, 128, 256) and 34 links (every bandwidt
 400 GB/s at 1, 10 and 20 µs, which includes the slide's four; the required 100 GB/s / 5 µs; and
 latency alone from 0.5 to 1000 µs at 100 GB/s), stock and realism, next to one GPU at the same batch
 and DP attention + EP2. DP attention + EP2 runs up to its own limit (502 at 2K): each GPU prefills
-half the batch (the simulator's moe_dp=2 run, chunked like the others), then decodes as in C1; its
-all-to-all uses the GPUs' own 50 GiB/s, 5 µs EP link, so it does not move with the swept AFD link.
+half the batch (the simulator's moe_dp=2 run, chunked like the others), then decodes as in C1. Its
+all-to-all, in prefill and decode, runs on the same link as the AFD pair: the hardware's EP link is
+set to the swept bandwidth and latency (`Setup.ep_bw_GBps`, `ep_latency_us`). Every batch is run at
+the required 100 GB/s / 5 µs; the other links only at batch 32 and its largest batch (2K, realism on).
 These figures replace the C1 figure (C1's results stay in `results/c1/frontier.csv`).
 Figures: `results/figures/pair_tpot.png`, `pair_ttft.png`, `pair_throughput.png`, four panels each:
 batch, prompt, link bandwidth and link latency. Color is the design and every line is solid, except

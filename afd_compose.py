@@ -233,8 +233,10 @@ def pp2(base: sw.Setup, batch: int) -> Point:
     return Point("pp2", "simulator", 2, batch, one("first"), one("last"), {"stage_send_us": send * 1e6})
 
 
-def dp_ep(base: sw.Setup, batch_total: int, n: int = 2, *, composed: bool = True) -> Point:
-    """DP attention + EP over n GPUs, ``batch_total`` sequences in all (batch_total / n per GPU)."""
+def dp_ep(base: sw.Setup, batch_total: int, n: int = 2, *, composed: bool = True,
+          link: Optional[Tuple[float, float]] = None) -> Point:
+    """DP attention + EP over n GPUs, ``batch_total`` sequences in all (batch_total / n per GPU).
+    ``link`` (bytes/s, s) prices the all-to-all; None uses the hardware's EP link."""
     if not composed:
         s = base.with_(side="both", moe_dp=n)
         f, l = terms(s, batch_total, "first"), terms(s, batch_total, "last")
@@ -243,7 +245,7 @@ def dp_ep(base: sw.Setup, batch_total: int, n: int = 2, *, composed: bool = True
     att = base.with_(side="attention")
     ffn = base.with_(side="ffn", moe_dp=n)
     hs = _hidden_bytes(base)
-    bw, alpha = _link(ffn, "ep")
+    bw, alpha = link if link is not None else _link(ffn, "ep")
     # Each token goes to the other GPUs that hold one of its experts: d(n) * (n - 1) / n copies.
     remote = fan_out(n) * (n - 1) / n
 
@@ -1082,6 +1084,8 @@ C10_BATCHES = (1, 8, 32, 64, 128, 256, 512)
 C10_BANDWIDTHS_GBPS = (0.1, 0.25, 0.5, 1.0, 2.5, 10.0, 25.0, 100.0, 400.0)
 C10_LATENCIES_US = (1.0, 10.0, 20.0)
 C10_REQUIRED_LINK = (100.0, 5.0)
+DP_EP_DESIGN = "DP attention + EP2"
+R_PROMPT_2K = 2048  # the link panels' prompt
 # Latency alone at the required 100 GB/s, for the latency panel.
 C10_LAT_SWEEP_US = (0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0)
 C10_LINKS = tuple(dict.fromkeys(tuple(itertools.product(C10_BANDWIDTHS_GBPS, C10_LATENCIES_US)) + (C10_REQUIRED_LINK,)
@@ -1117,9 +1121,9 @@ def study_c10(out: Path = sw.RESULTS / "c10") -> Path:
             jobs += [(base, b) for b in cands]
             jobs += [(base, b) for b in batches if b <= cands[-1]]  # small batches: one prefill run each
             # DP attention + EP2: each GPU prefills half the batch (moe_dp=2 runs are per GPU).
-            ep = base.with_(moe_dp=2)
-            jobs += [(ep, b) for b in cands]
-            jobs += [(ep, b // 2) for b in c10_dp_ep_batches(base)[0] if b // 2 <= cands[-1]]
+            for ep, ep_batches in _c10_dp_ep_plan(real, base):
+                jobs += [(ep, b) for b in cands]
+                jobs += [(ep, b // 2) for b in ep_batches if b // 2 <= cands[-1]]
     prefill_runs(jobs)
     rows = []
     for real, prompt, output, base, batches, lim in plan:
@@ -1168,32 +1172,47 @@ def c10_dp_ep_batches(base: sw.Setup) -> Tuple[List[int], int]:
     return sorted({b for b in C10_BATCHES + (2,) if b % 2 == 0 and b <= lim} | {lim}), lim
 
 
-def _c10_dp_ep_rows(real: bool, prompt: int, output: int, base: sw.Setup, lim_att: int, lim_single: int) -> List[Dict]:
-    """DP attention + EP2 next to the pair. Each GPU prefills half the batch (the simulator's moe_dp=2
-    run, chunked like the others), then decodes it (composed dp_ep). Its all-to-all uses the GPUs' own
-    EP link (the hardware's 50 GiB/s, 5 µs, as in C1), so it does not change with the swept AFD link."""
-    nb = _no_link(base)
-    ep = base.with_(moe_dp=2)
+def _c10_dp_ep_plan(real: bool, base: sw.Setup) -> List[Tuple[sw.Setup, List[int]]]:
+    """DP attention + EP2's runs: (setup with its EP link set, batches). Its all-to-all uses the same
+    link as the AFD pair. Every batch at the required link (the batch and prompt panels); at the
+    other links only batch 32 and its largest batch, at prompt 2K, realism on (the link panels)."""
     batches, lim = c10_dp_ep_batches(base)
+    plan = []
+    for bw, lat in C10_LINKS:
+        ep = base.with_(moe_dp=2, ep_bw_GBps=bw, ep_latency_us=lat)
+        if (bw, lat) == C10_REQUIRED_LINK:
+            plan.append((ep, batches))
+        elif real and base.prompt == R_PROMPT_2K:
+            plan.append((ep, sorted({b for b in (32, lim) if b <= lim})))
+    return plan
+
+
+def _c10_dp_ep_rows(real: bool, prompt: int, output: int, base: sw.Setup, lim_att: int, lim_single: int) -> List[Dict]:
+    """DP attention + EP2 next to the pair, on the same link. Each GPU prefills half the batch (the
+    simulator's moe_dp=2 run with its EP link set to the swept link, chunked like the others), then
+    decodes it (composed dp_ep, its all-to-all priced on the same link)."""
+    nb = _no_link(base)
+    _, lim = c10_dp_ep_batches(base)
     cands = C9_PREFILL_CANDIDATES[prompt]
-    p_batch, t_p = prefill_batch(ep, cands)
     rows = []
-    for b in batches:
-        half = b // 2
-        t_small, fits = prefill(ep, half) if half <= cands[-1] else (None, True)
-        t_pre, chunks, _ = chunked_prefill(half, p_batch, t_p, t_small)
-        p = dp_ep(nb, b)
-        rows.append({"realism": int(real), "prompt": prompt, "output": output, "batch": b,
-                     "b_max_attention_gpu": lim_att, "b_max_single_gpu": lim_single, "b_max_dp_ep2": lim,
-                     "prefill_batch": half if chunks == 1 else p_batch, "prefill_chunks": chunks, "prefill_s": t_pre,
-                     "prefill_fits_one_gpu": int(fits), "design": "DP attention + EP2", "overlap": "",
-                     "bw_GBps": "", "latency_us": "", "tpot_ms": p.avg_s * 1e3, "first_step_ms": p.first_s * 1e3,
-                     "last_step_ms": p.last_s * 1e3, "ttft_s": t_pre + p.first_s, "kv_handoff_exposed_s": 0.0,
-                     "kv_layer_message_s": 0.0, "tok_s": b / p.avg_s, "tok_s_per_gpu": b / p.avg_s / 2,
-                     "tA_us": p.parts["tA_us"], "tF_us": p.parts["tF_us"], "tc_us": p.parts["tc_us"]})
+    for ep, batches in _c10_dp_ep_plan(real, base):
+        bw, lat = ep.ep_bw_GBps, ep.ep_latency_us
+        p_batch, t_p = prefill_batch(ep, cands)
+        for b in batches:
+            half = b // 2
+            t_small, fits = prefill(ep, half) if half <= cands[-1] else (None, True)
+            t_pre, chunks, _ = chunked_prefill(half, p_batch, t_p, t_small)
+            p = dp_ep(nb, b, link=(bw * 1e9, lat * 1e-6))
+            rows.append({"realism": int(real), "prompt": prompt, "output": output, "batch": b,
+                         "b_max_attention_gpu": lim_att, "b_max_single_gpu": lim_single, "b_max_dp_ep2": lim,
+                         "prefill_batch": half if chunks == 1 else p_batch, "prefill_chunks": chunks,
+                         "prefill_s": t_pre, "prefill_fits_one_gpu": int(fits), "design": DP_EP_DESIGN,
+                         "overlap": "", "bw_GBps": bw, "latency_us": lat, "tpot_ms": p.avg_s * 1e3,
+                         "first_step_ms": p.first_s * 1e3, "last_step_ms": p.last_s * 1e3,
+                         "ttft_s": t_pre + p.first_s, "kv_handoff_exposed_s": 0.0, "kv_layer_message_s": 0.0,
+                         "tok_s": b / p.avg_s, "tok_s_per_gpu": b / p.avg_s / 2,
+                         "tA_us": p.parts["tA_us"], "tF_us": p.parts["tF_us"], "tc_us": p.parts["tc_us"]})
     return rows
-
-
 
 
 def main(argv: Optional[List[str]] = None) -> None:
