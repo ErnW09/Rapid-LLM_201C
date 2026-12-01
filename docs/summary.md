@@ -320,13 +320,18 @@ on the same 8 GPUs?
 ### 12. The 1A + 1F pair: TTFT and TPOT, with and without overlap (C10)
 
 `results/c10/pair.csv` sweeps batch (1 up to the attention GPU's limit, with one GPU's limit on the
-grid too), prompt (1K–32K), output (32, 128, 256) and 28 links (every bandwidth from 0.1 to
-400 GB/s at 1, 10 and 20 µs, which includes the slide's four, plus the required 100 GB/s / 5 µs),
-stock and realism, next to one GPU at the same batch. Figures: `results/figures/pair_tpot.png`,
-`pair_ttft.png`, `pair_throughput.png`. In the TPOT and TTFT figures, color is the design and every
-line is solid, except on the right-hand link panel: there bandwidth is on the x axis and line style is
-the latency (solid 1 µs, dashed 10 µs, dotted 20 µs); stars mark the required link of the other two
-panels.
+grid too), prompt (1K–32K), output (32, 128, 256) and 34 links (every bandwidth from 0.1 to
+400 GB/s at 1, 10 and 20 µs, which includes the slide's four; the required 100 GB/s / 5 µs; and
+latency alone from 0.5 to 1000 µs at 100 GB/s), stock and realism, next to one GPU at the same batch
+and DP attention + EP2. DP attention + EP2 runs up to its own limit (502 at 2K): each GPU prefills
+half the batch (the simulator's moe_dp=2 run, chunked like the others), then decodes as in C1; its
+all-to-all uses the GPUs' own 50 GiB/s, 5 µs EP link, so it does not move with the swept AFD link.
+These figures replace the C1 figure (C1's results stay in `results/c1/frontier.csv`).
+Figures: `results/figures/pair_tpot.png`, `pair_ttft.png`, `pair_throughput.png`, four panels each:
+batch, prompt, link bandwidth and link latency. Color is the design and every line is solid, except
+on the bandwidth panel, where line style is the latency (solid 1 µs, dashed 10 µs, dotted 20 µs);
+stars mark the required link of the left panels. The latency panel holds 100 GB/s. The TPOT batch
+panel labels each design's largest batch with its tok/s per GPU. Figure titles carry no study codes.
 - **TPOT** = mean of the first and last decode steps (R1's decode time / O).
 - **TTFT** = prefill + the exposed KV handoff + the first decode step (R1's definition), with a
   static batch. A batch above the largest prefill candidate is prefilled in chunks of the largest

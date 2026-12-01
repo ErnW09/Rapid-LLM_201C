@@ -7,6 +7,7 @@ Figures go to results/figures/ (gitignored, decision 7). Colors: a fixed categor
 per design wherever it appears (validated palette: blue, orange, aqua, yellow, magenta, green).
 """
 
+import re
 from pathlib import Path
 
 import matplotlib
@@ -78,48 +79,11 @@ C1_DESIGNS = [("single", "simulator", "-"), ("afd_1:1", "fanout_overlap", "-"), 
               ("tp2", "corrected", "-"), ("pp2", "simulator", "-"), ("dp_ep2", "composed", "-")]
 
 
-# C1 figure: realism on, without TP2 and PP2 (both stay in results/c1/frontier.csv, with the stock rows).
-C1_PLOT_DESIGNS = [d for d in C1_DESIGNS if d[0] not in ("tp2", "pp2")]
-
-
-def fig_c1():
-    """TPOT against batch size; the largest batch of each design is labelled with its throughput."""
-    f = pd.read_csv(HERE / "c1" / "frontier.csv")
-    f = f[f.realism == 1]
-    fig, ax = plt.subplots(figsize=(6.5, 4.2))
-    # Label offsets (points) and vertical anchor, so the two end points near B = 365-474 do not collide.
-    place = {("afd_1:1", "fanout_overlap"): ((8, -6), "top"), ("dp_ep2", "composed"): ((8, 4), "bottom")}
-    for design, variant, style in C1_PLOT_DESIGNS:
-        d = f[(f.design == design) & (f.variant == variant)].sort_values("batch_total")
-        if d.empty:
-            continue
-        label = LABEL[design] + ("" if style == "-" else " (no overlap)")
-        color = NO_OVERLAP if "nooverlap" in variant else COLOR[design]
-        ax.plot(d.batch_total, d.step_avg_ms, style, color=color, label=label, marker="o", markersize=3)
-        end = d.iloc[-1]
-        ax.plot(end.batch_total, end.step_avg_ms, "o", color=color, markersize=7,
-                markeredgecolor="white", markeredgewidth=1.5)
-        offset, va = place.get((design, variant), ((6, -4), "top"))
-        ax.annotate(f"B={int(end.batch_total)}\n{end.tok_per_s_per_gpu:,.0f} tok/s per GPU",
-                    (end.batch_total, end.step_avg_ms), textcoords="offset points", xytext=offset,
-                    fontsize=7, color=color, va=va, zorder=5,
-                    bbox=dict(boxstyle="round,pad=0.15", fc="white", ec="none", alpha=0.85))
-    ax.set_xscale("log", base=2)
-    ticks = [2 ** i for i in range(11)]
-    ax.set_xticks(ticks, [str(t) for t in ticks])
-    ax.set_xlim(0.7, 2048)
-    ax.set_xlabel("batch size (sequences per design: one GPU, or the 2-GPU group)")
-    ax.set_ylabel("TPOT, ms per token (average decode step)")
-    ax.set_title("Max Batch", color=INK, loc="left")
-    ax.legend(fontsize=7, loc="upper left")
-    _save(fig, "c1_frontier.png")
-
-
 def fig_c8():
     f = pd.read_csv(HERE / "c8" / "dense.csv")
     f = f[f.kind == "frontier"]
     fig, ax = plt.subplots(figsize=(5.5, 4))
-    _frontier_panel(ax, f, "C8: dense Llama-3.1-8B, 2 GPUs",
+    _frontier_panel(ax, f, "Dense Llama-3.1-8B, 2 GPUs",
                     [("single", "simulator", "-"), ("afd_1:1", "fanout_overlap", "-"), ("afd_1:1", "fanout_nooverlap", "--"),
                      ("tp2", "simulator", "-"), ("pp2", "simulator", "-")])
     ax.legend(fontsize=7)
@@ -168,7 +132,7 @@ def fig_c3():
     d = f[(f.realism == 1) & (f.variant == "fanout_nooverlap") & (f.batch_total > 32)]
     piv = d.pivot(index="latency_us", columns="bw_GBps", values="gain_vs_single_per_gpu")
     fig, ax = plt.subplots(figsize=(5.5, 3.8))
-    _heat(ax, piv, "C3: AFD 1:1 (no overlap) tok/s per GPU / 1 GPU, B_max", fmt="{:.2f}")
+    _heat(ax, piv, "AFD 1:1 (no overlap) tok/s per GPU / 1 GPU, B_max", fmt="{:.2f}")
     ax.set_xlabel("link bandwidth (GB/s)")
     ax.set_ylabel("link latency (µs)")
     _save(fig, "c3_link.png")
@@ -191,7 +155,7 @@ def fig_c2():
     ax.yaxis.set_minor_formatter(matplotlib.ticker.NullFormatter())
     ax.set_xlabel("prompt length (tokens)")
     ax.set_ylabel("tok/s per GPU at largest batch (log)")
-    ax.set_title("C2: context length (realism on)", loc="left", color=INK)
+    ax.set_title("Context length (realism on)", loc="left", color=INK)
     ax.legend(fontsize=7)
     _save(fig, "c2_context.png")
 
@@ -209,7 +173,7 @@ def fig_c5():
         ax.set_xscale("log", base=2)
         ax.set_xlabel("sequences per attention GPU")
         ax.set_ylabel("ms per decode step")
-        ax.set_title(f"C5: AFD {m}:1, realism on", loc="left", color=INK)
+        ax.set_title(f"AFD {m}:1, realism on", loc="left", color=INK)
         ax.legend(fontsize=7)
     _save(fig, "c5_microbatch.png")
 
@@ -238,7 +202,7 @@ def fig_c7():
         ax.set_ylabel("system tok/s per GPU")
         for i, v in enumerate(vals):
             ax.text(i, v, f"{v:,.0f}", ha="center", va="bottom", fontsize=6, color=INK)
-    fig.suptitle("C7: 8 A100s, realism on, link 400 GB/s / 1 µs", x=0.01, ha="left", color=INK)
+    fig.suptitle("8 A100s, realism on, link 400 GB/s / 1 µs", x=0.01, ha="left", color=INK)
     _save(fig, "c7_pools.png")
 
 
@@ -248,25 +212,26 @@ def fig_v2():
     fig, ax = plt.subplots(figsize=(6, 3.6))
     labels, x = [], 0
     for label, d in m.groupby("label", sort=False):
-        stock = d[d.moe_single_launch == 0].sim_ms_per_token.iloc[0]
-        real = d[d.moe_single_launch == 1].sim_ms_per_token.iloc[0]
+        base = d[d.moe_single_launch == 0].sim_ms_per_token.iloc[0]  # stock MoE pricing
+        revised = d[d.moe_single_launch == 1].sim_ms_per_token.iloc[0]  # MoE realism switches on
         meas = d.measured_ms_per_token.iloc[0]
-        for i, (v, c, name) in enumerate(((meas, INK2, "measured"), (stock, COLOR["single"], "simulator, stock"),
-                                          (real, COLOR["afd_1:1"], "simulator, realism"))):
+        for i, (v, c, name) in enumerate(((meas, INK2, "measured"), (base, COLOR["single"], "simulator, base"),
+                                          (revised, COLOR["afd_1:1"], "simulator, revised"))):
             ax.bar(x + i * 0.28, v, width=0.26, color=c, label=name if x == 0 else None)
             ax.text(x + i * 0.28, v, f"{v:.1f}", ha="center", va="bottom", fontsize=7, color=INK)
-        labels.append(label.split(":")[0])
+        # The source without its study code ("A1 blog" -> "blog"), and the batch it was measured at.
+        labels.append(f"{re.sub(r'^[A-Z][0-9]+ ', '', label.split(':')[0])}\n(batch {int(d.batch.iloc[0])})")
         x += 1
     ax.set_yscale("log")
     ax.set_xticks([i + 0.28 for i in range(len(labels))], labels)
     ax.set_ylabel("ms per token (log)")
-    ax.set_title("V2: one A100, Qwen3-30B-A3B decode", loc="left", color=INK)
+    ax.set_title("One A100, Qwen3-30B-A3B decode", loc="left", color=INK)
     ax.legend(fontsize=7)
-    _save(fig, "v2_validation.png")
+    _save(fig, "validation.png")
 
 
 def fig_c9():
-    """C9: where the decode-pool gain (AFD pair over one GPU, per GPU) ends, against the per-layer
+    """where the decode-pool gain (AFD pair over one GPU, per GPU) ends, against the per-layer
     transfer time and against the prompt length. Realism on, O = 128."""
     link = pd.read_csv(HERE / "c9" / "link.csv")
     prompt = pd.read_csv(HERE / "c9" / "prompt.csv")
@@ -286,7 +251,7 @@ def fig_c9():
     ax.set_xscale("log")
     ax.set_xlabel("one-way transfer per layer, tc (µs); squares = the slide's four links")
     ax.set_ylabel("AFD pair / one GPU, tok/s per GPU")
-    ax.set_title("C9: gain against transfer time (realism, O = 128)", loc="left", color=INK)
+    ax.set_title("Gain against transfer time (realism, O = 128)", loc="left", color=INK)
     ax.legend(fontsize=7, ncol=2)
 
     ax = axes[1]
@@ -302,7 +267,7 @@ def fig_c9():
     ax.set_xscale("log", base=2)
     ax.set_xlabel("prompt length (tokens)")
     ax.set_ylabel("AFD pair / one GPU, tok/s per GPU")
-    ax.set_title("C9: gain against prompt length (25 GB/s, 20 µs, O = 128)", loc="left", color=INK)
+    ax.set_title("Gain against prompt length (25 GB/s, 20 µs, O = 128)", loc="left", color=INK)
     ax.legend(fontsize=7)
     _save(fig, "c9_gain_end.png")
 
@@ -856,9 +821,11 @@ PAIR_SERIES = [  # (label, design, overlap, color, style, marker). All solid: li
     ("1 GPU", "1 GPU", None, "#257de0", "-", "s"),
     ("AFD 1A+1F, no overlap", "AFD 1A+1F", 0, NO_OVERLAP, "-", "o"),
     ("AFD 1A+1F, overlap", "AFD 1A+1F", 1, "#f47230", "-", "o"),
+    ("DP attention + EP2", "DP attention + EP2", None, COLOR["dp_ep2"], "-", "D"),
 ]
+DP_EP = "DP attention + EP2"
 PAIR_BASE = {"prompt": 2048, "output": 128, "batch": 32, "link": (100.0, 5.0)}  # the required point, O = 128
-# The link panels sweep bandwidth on the x axis; line style tells the link latency apart (µs).
+# The bandwidth panels sweep bandwidth on the x axis; line style tells the link latency apart (µs).
 PAIR_LATENCY_STYLES = ((1.0, "-"), (10.0, "--"), (20.0, ":"))
 
 
@@ -869,16 +836,71 @@ def _pair(f, design, ov, link):
     return d
 
 
-def _pair_link_panel(ax, f, metric, pb):
-    """``metric`` against link bandwidth (log), one line per latency, at the required prompt, output
-    and batch. One GPU has no link: a flat line. Stars: the required link of the other two panels."""
-    g = f[(f.prompt == pb["prompt"]) & (f.output == pb["output"]) & (f.batch == pb["batch"])]
+def _pair_at_limit(d, design):
+    """Rows of ``design`` at its own largest batch."""
+    lim = {"1 GPU": d.b_max_single_gpu, DP_EP: d.b_max_dp_ep2}.get(design, d.b_max_attention_gpu)
+    return d[d.batch == lim]
+
+
+def _pair_limits(g):
+    """Every design's largest batch at one prompt and output: one GPU, the attention GPU, DP + EP2."""
+    return {int(g.b_max_single_gpu.iloc[0]), int(g.b_max_attention_gpu.iloc[0]),
+            int(g[g.design == DP_EP].b_max_dp_ep2.iloc[0])}
+
+
+def _batch_ticks(ax, bt):
+    """Batch ticks; a tick too close to the one before it drops a line so the two stay readable."""
+    labels = [("\n" if i and bt[i] / bt[i - 1] < 1.6 else "") + str(b) for i, b in enumerate(bt)]
+    ax.set_xticks(bt, labels, fontsize=9)
+    ax.xaxis.set_minor_formatter(matplotlib.ticker.NullFormatter())
+
+
+def _label_ends(ax, d_by_series, metric):
+    """Mark each design's largest batch and label it with B and tok/s per GPU. Ends near the right
+    edge get their labels in a column past the last batch, spread so they do not overlap."""
+    ends = []
+    for (label, design, ov, color, style, marker), d in d_by_series:
+        end = _pair_at_limit(d, design)
+        if not end.empty:
+            ends.append((end.iloc[0], color))
+    right = max(e.batch for e, _ in ends)
+    gap = 0.16 * max(e[metric] for e, _ in ends)  # two-line labels
+    column = sorted([x for x in ends if x[0].batch >= right / 2], key=lambda x: -x[0][metric])
+    ys = []
+    for e, _ in column:
+        ys.append(min(e[metric], ys[-1] - gap) if ys else e[metric])
+    for e, color in ends:
+        ax.plot(e.batch, e[metric], "o", color=color, markersize=8, markeredgecolor="white",
+                markeredgewidth=1.5, zorder=5)
+    text = lambda e: f"B={int(e.batch)}\n{e.tok_s_per_gpu:,.0f} tok/s per GPU"
+    for (e, color), y in zip(column, ys):
+        ax.annotate(text(e), (e.batch, e[metric]), xytext=(right * 1.45, y), textcoords="data", fontsize=8,
+                    color=color, va="center", zorder=6, arrowprops=dict(arrowstyle="-", color=color, lw=0.8),
+                    bbox=dict(boxstyle="round,pad=0.15", fc="white", ec="none", alpha=0.9))
+    for e, color in ends:
+        if e.batch < right / 2:
+            ax.annotate(text(e), (e.batch, e[metric]), textcoords="offset points", xytext=(-6, 6), fontsize=8,
+                        color=color, ha="right", va="bottom", zorder=6,
+                        bbox=dict(boxstyle="round,pad=0.15", fc="white", ec="none", alpha=0.85))
+
+
+def _flat(ax, g, metric, xs):
+    """Designs with no AFD link (one GPU, DP attention + EP2): a flat line across ``xs``."""
+    for label, design, ov, color, _, marker in PAIR_SERIES:
+        if ov is None and not g[g.design == design].empty:
+            y = float(g[g.design == design][metric].iloc[0])
+            ax.plot([xs[0], xs[-1]], [y, y], "-", color=color, label=label)
+
+
+def _pair_link_panel(ax, g, metric, pb, where, note=False, others="left panels"):
+    """``metric`` against link bandwidth (log), one line per latency. ``g``: the rows to draw (one batch
+    per design). Designs without the AFD link are flat. Stars: the required link of the left panels."""
     afd = g[g.design == "AFD 1A+1F"]
     bws = sorted(afd[afd.latency_us.isin([lat for lat, _ in PAIR_LATENCY_STYLES])].bw_GBps.unique())
-    label, _, _, color, _, _ = PAIR_SERIES[0]
-    one = float(g[g.design == "1 GPU"][metric].iloc[0])
-    ax.plot([bws[0], bws[-1]], [one, one], "-", color=color, label=label)
-    for label, design, ov, color, _, marker in PAIR_SERIES[1:]:
+    _flat(ax, g, metric, bws)
+    for label, design, ov, color, _, marker in PAIR_SERIES:
+        if ov is None:
+            continue
         d = afd[afd.overlap == ov]
         for lat, style in PAIR_LATENCY_STYLES:
             s = d[d.latency_us == lat].sort_values("bw_GBps")
@@ -888,88 +910,98 @@ def _pair_link_panel(ax, f, metric, pb):
     ax.set_xscale("log")
     ax.set_xticks(bws, [f"{b:g}" for b in bws], fontsize=8)
     ax.xaxis.set_minor_formatter(matplotlib.ticker.NullFormatter())
-    ax.set_xlabel(f"link bandwidth, GB/s (prompt {pb['prompt'] // 1024}K, batch {pb['batch']})")
+    ax.set_xlabel(f"link bandwidth, GB/s ({where})")
     handles = [matplotlib.lines.Line2D([], [], color=INK2, linestyle=style, label=f"{lat:g} µs")
                for lat, style in PAIR_LATENCY_STYLES]
     handles.append(matplotlib.lines.Line2D([], [], color=INK2, marker="*", markersize=9, linestyle="",
-                                           label=f"{pb['link'][0]:g} GB/s, {pb['link'][1]:g} µs (left panels)"))
+                                           label=f"{pb['link'][0]:g} GB/s, {pb['link'][1]:g} µs ({others})"))
     ax.legend(handles=handles, title="link latency", loc="upper right", fontsize=8, title_fontsize=8)
-    # Where the link stops hiding: the lowest swept bandwidth at which the AFD lines are still flat.
-    at = afd[afd.latency_us.isin([lat for lat, _ in PAIR_LATENCY_STYLES])]
-    if metric == "ttft_s":
-        hidden = at.groupby("bw_GBps").kv_handoff_exposed_s.max()
-        spread = at.groupby(["bw_GBps", "overlap"]).ttft_s.agg(lambda v: v.max() - v.min()).max() * 1e3
-        note = (f"the KV handoff hides behind prefill at\n{hidden[hidden == 0].index.min():g} GB/s and up "
-                f"(shows from {hidden[hidden > 0].index.max():g}); below,\nTTFT grows as KV size / bandwidth. "
-                f"Latency\nmoves TTFT by ≤ {spread:.1f} ms: its lines coincide")
-    else:
+    if note:  # TPOT: where the link stops hiding
+        at = afd[afd.latency_us.isin([lat for lat, _ in PAIR_LATENCY_STYLES])]
         ov = at[at.overlap == 1]
         flat = ov.tpot_ms.min()
         lowest = ov.groupby("bw_GBps").tpot_ms.max()
         spread = at[at.overlap == 0].groupby("bw_GBps").tpot_ms.agg(lambda v: v.max() - v.min())
-        note = (f"with overlap the transfer hides behind\nthe FFN down to "
+        text = (f"with overlap the transfer hides behind\nthe FFN down to "
                 f"{lowest[lowest <= flat * 1.001].index.min():g} GB/s. 1 → 20 µs latency\nadds "
                 f"{spread.max():.1f} ms without overlap, and\nnothing with overlap while the link hides")
-    ax.text(0.98, 0.42, note, transform=ax.transAxes, ha="right", va="bottom", fontsize=8, color=INK2)
+        ax.text(0.98, 0.42, text, transform=ax.transAxes, ha="right", va="bottom", fontsize=8, color=INK2)
+
+
+def _pair_latency_panel(ax, g, metric, pb, where):
+    """``metric`` against link latency (log) at the required bandwidth. Star: the required latency."""
+    bw = pb["link"][0]
+    afd = g[(g.design == "AFD 1A+1F") & (g.bw_GBps == bw)]
+    lats = sorted(afd.latency_us.unique())
+    _flat(ax, g, metric, lats)
+    for label, design, ov, color, style, marker in PAIR_SERIES:
+        if ov is None:
+            continue
+        d = afd[afd.overlap == ov].sort_values("latency_us")
+        ax.plot(d.latency_us, d[metric], style, color=color, marker=marker, markersize=3, label=label)
+        req = d[d.latency_us == pb["link"][1]]
+        ax.plot(req.latency_us, req[metric], "*", color=color, markersize=11, markeredgecolor="white", zorder=5)
+    ax.set_xscale("log")
+    ax.set_xticks(lats, [f"{v:g}" for v in lats], fontsize=8)
+    ax.xaxis.set_minor_formatter(matplotlib.ticker.NullFormatter())
+    ax.set_xlabel(f"link latency, µs ({bw:g} GB/s; {where})")
 
 
 def _pair_figure(metric, ylabel, name, title):
-    """One row of three panels for ``metric``: against batch, prompt and link bandwidth (other inputs
-    at the required point: prompt 2048, output 128, batch 32, 100 GB/s / 5 µs). Realism on."""
+    """One row of four panels for ``metric``: against batch, prompt, link bandwidth and link latency
+    (other inputs at the required point: prompt 2048, output 128, batch 32, 100 GB/s / 5 µs). Realism on."""
     f = pd.read_csv(HERE / "c10" / "pair.csv")
     f = f[f.realism == 1]
     pb = PAIR_BASE
     with plt.rc_context(SLIDE_RC):
-        fig, axes = plt.subplots(1, 3, figsize=(15, 4.4))
-        for label, design, ov, color, style, marker in PAIR_SERIES:
-            key = metric
+        fig, axes = plt.subplots(1, 4, figsize=(20, 4.4))
+        by_series = []
+        for series in PAIR_SERIES:
+            label, design, ov, color, style, marker = series
             # 1. against batch
             d = _pair(f[(f.prompt == pb["prompt"]) & (f.output == pb["output"])], design, ov, pb["link"]).sort_values("batch")
-            axes[0].plot(d.batch, d[key], style, color=color, marker=marker, markersize=4, label=label)
+            axes[0].plot(d.batch, d[metric], style, color=color, marker=marker, markersize=4, label=label)
+            by_series.append((series, d))
             # 2. against prompt
             d = _pair(f[(f.batch == pb["batch"]) & (f.output == pb["output"])], design, ov, pb["link"]).sort_values("prompt")
-            axes[1].plot(d.prompt, d[key], style, color=color, marker=marker, markersize=4, label=label)
-        # 3. against link bandwidth, one line per latency
-        _pair_link_panel(axes[2], f, metric, pb)
+            axes[1].plot(d.prompt, d[metric], style, color=color, marker=marker, markersize=4, label=label)
+        # 3 and 4. against link bandwidth (one line per latency), then link latency
+        g = f[(f.prompt == pb["prompt"]) & (f.output == pb["output"]) & (f.batch == pb["batch"])]
+        where = f"prompt {pb['prompt'] // 1024}K, batch {pb['batch']}"
+        _pair_link_panel(axes[2], g, metric, pb, where, note=metric == "tpot_ms")
+        _pair_latency_panel(axes[3], g, metric, pb, where)
+        if metric == "tpot_ms":
+            _label_ends(axes[0], by_series, metric)
         axes[0].set_xscale("log", base=2)
         gb = f[(f.prompt == pb["prompt"]) & (f.output == pb["output"])]
-        limits = {int(gb.b_max_single_gpu.iloc[0]), int(gb.b_max_attention_gpu.iloc[0])}
-        # Keep both designs' limits; drop grid batches too close to one to read (115 vs 128 at 2K).
+        limits = _pair_limits(gb)
+        # Keep every design's limit; drop grid batches too close to one to read (115 vs 128 at 2K).
         bt = sorted(limits | {int(b) for b in gb.batch.unique() if all(max(b, l) / min(b, l) >= 1.6 for l in limits)})
-        axes[0].set_xticks(bt, [str(b) for b in bt], fontsize=9)
-        axes[0].xaxis.set_minor_formatter(matplotlib.ticker.NullFormatter())
-        axes[0].set_xlabel(f"batch (prompt {pb['prompt'] // 1024}K; AFD up to the attention GPU's limit)")
+        _batch_ticks(axes[0], bt)
+        if metric == "tpot_ms":
+            axes[0].set_xlim(0.8, max(limits) * 9)  # room for the label column right of the end points
+        axes[0].set_xlabel(f"batch (prompt {pb['prompt'] // 1024}K; each design up to its limit)")
         axes[1].set_xscale("log", base=2)
-        at_b = f[(f.batch == pb["batch"]) & (f.output == pb["output"])]
-        xt = sorted(at_b.prompt.unique())
+        xt = sorted(f[(f.batch == pb["batch"]) & (f.output == pb["output"])].prompt.unique())
         axes[1].set_xticks(xt, [f"{p // 1024}K" for p in xt])
         axes[1].xaxis.set_minor_formatter(matplotlib.ticker.NullFormatter())
         axes[1].set_xlabel(f"prompt length (batch {pb['batch']})")
-        missing = sorted(set(f.prompt.unique()) - set(xt))
-        if missing:
-            lim = f[(f.prompt == missing[0]) & (f.output == pb["output"])].b_max_attention_gpu.iloc[0]
-            axes[1].text(0.98, 0.04, f"batch {pb['batch']} does not fit at {missing[0] // 1024}K\n"
-                         f"(attention GPU holds {lim}); 1 GPU stops\nwhere it runs out of memory",
+        short = sorted(set(f.prompt.unique()) - set(_pair(f[(f.batch == pb["batch"]) & (f.output == pb["output"])],
+                                                          "AFD 1A+1F", 1, pb["link"]).prompt))
+        if short and metric != "ttft_s":  # TTFT has no notes
+            lim = f[(f.prompt == short[0]) & (f.output == pb["output"])].b_max_attention_gpu.iloc[0]
+            axes[1].text(0.98, 0.04, f"batch {pb['batch']} does not fit the attention GPU at {short[0] // 1024}K\n"
+                         f"(it holds {lim}); 1 GPU stops where it runs out of memory",
                          transform=axes[1].transAxes, ha="right", va="bottom", fontsize=8, color=INK2)
-        if metric == "ttft_s":
-            # The designs share the prefill and differ only in the first decode step: say by how much.
-            main = f[f.design.isin(["1 GPU", "AFD 1A+1F"])]
-            main = main[(main.design == "1 GPU") | ((main.bw_GBps == pb["link"][0]) & (main.latency_us == pb["link"][1]))]
-            for ax, keys in ((axes[0], ("prompt", pb["prompt"], "batch")), (axes[1], ("batch", pb["batch"], "prompt"))):
-                g = main[(main[keys[0]] == keys[1]) & (main.output == pb["output"])]
-                spread = (g.groupby(keys[2]).ttft_s.max() - g.groupby(keys[2]).ttft_s.min()).max() * 1e3
-                ax.text(0.98, 0.3 if ax is axes[1] else 0.04,
-                        f"the three designs overlap: they share\nthe prefill and differ by ≤ {spread:.0f} ms\n"
-                        f"(first decode step + exposed KV handoff)",
-                        transform=ax.transAxes, ha="right", va="bottom", fontsize=8, color=INK2)
         for ax in axes:
             ax.set_ylabel(ylabel)
-            if metric == "ttft_s":
+        if metric == "ttft_s":
+            for ax in axes[:3]:  # batch, prompt and bandwidth span decades
                 ax.set_yscale("log")
                 ax.yaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda v, _: f"{v:g}"))
                 ax.yaxis.set_minor_formatter(matplotlib.ticker.NullFormatter())
-        if metric == "ttft_s":
             axes[2].set_ylim(1, axes[2].get_ylim()[1] * 4)  # a labelled tick under the flat lines; room above
+            axes[3].set_ylim(0, axes[3].get_ylim()[1] * 1.15)
         else:
             for ax in axes:
                 ax.set_ylim(0, ax.get_ylim()[1] * 1.1)
@@ -980,27 +1012,26 @@ def _pair_figure(metric, ylabel, name, title):
 
 
 def fig_pair_throughput():
-    """tok/s per GPU: against batch (prompt 2K), and at each design's largest batch against prompt
-    and link. The pair counts 2 GPUs. Realism on, output 128, 100 GB/s / 5 µs unless swept."""
+    """tok/s per GPU: against batch (prompt 2K), and at each design's largest batch against prompt,
+    link bandwidth and link latency. Two-GPU designs count 2 GPUs. Realism on, output 128,
+    100 GB/s / 5 µs unless swept."""
     f = pd.read_csv(HERE / "c10" / "pair.csv")
     f = f[(f.realism == 1) & (f.output == PAIR_BASE["output"])]
     pb = PAIR_BASE
-    links = [(25.0, 20.0), (25.0, 1.0), (100.0, 5.0), (400.0, 20.0), (400.0, 1.0)]
-
-    def at_limit(d, design):
-        lim = d.b_max_single_gpu if design == "1 GPU" else d.b_max_attention_gpu
-        return d[d.batch == lim]
+    at_limit = _pair_at_limit
 
     with plt.rc_context(SLIDE_RC):
-        fig, axes = plt.subplots(1, 3, figsize=(15, 4.6))
+        fig, axes = plt.subplots(2, 2, figsize=(13, 9))
+        axes = axes.flatten()  # batch, prompt / bandwidth, latency
+        g2k = f[f.prompt == pb["prompt"]]
         for label, design, ov, color, style, marker in PAIR_SERIES:
             # 1. against batch, with each design's largest batch labelled
-            d = _pair(f[f.prompt == pb["prompt"]], design, ov, pb["link"]).sort_values("batch")
+            d = _pair(g2k, design, ov, pb["link"]).sort_values("batch")
             axes[0].plot(d.batch, d.tok_s_per_gpu, style, color=color, marker=marker, markersize=4, label=label)
             end = at_limit(d, design).iloc[0]
             axes[0].plot(end.batch, end.tok_s_per_gpu, "o", color=color, markersize=8, markeredgecolor="white",
                          markeredgewidth=1.5, zorder=5)
-            right = design != "1 GPU"  # the pair's end points sit at the right edge: label them to the right
+            right = design != "1 GPU"  # the other end points sit at the right edge: label them to the right
             axes[0].annotate(f"{end.tok_s_per_gpu:,.0f}\n(B={int(end.batch)})", (end.batch, end.tok_s_per_gpu),
                              textcoords="offset points", xytext=(9, 0) if right else (-10, 4),
                              ha="left" if right else "right", va="center" if right else "bottom",
@@ -1008,18 +1039,17 @@ def fig_pair_throughput():
             # 2. at the largest batch, against prompt
             d = at_limit(_pair(f, design, ov, pb["link"]), design).sort_values("prompt")
             axes[1].plot(d.prompt, d.tok_s_per_gpu, style, color=color, marker=marker, markersize=4, label=label)
-            # 3. at the largest batch, against link
-            g = at_limit(f[(f.prompt == pb["prompt"]) & (f.design == design)], design)
-            ys = [float((g if ov is None else g[(g.overlap == ov) & (g.bw_GBps == bw) & (g.latency_us == lat)])
-                        .tok_s_per_gpu.iloc[0]) for bw, lat in links]
-            axes[2].plot(range(len(links)), ys, style, color=color, marker=marker, markersize=4, label=label)
+        # 3 and 4. at each design's largest batch, against link bandwidth, then link latency
+        g = pd.concat([at_limit(g2k[g2k.design == design], design) for design in g2k.design.unique()])
+        where = f"prompt {pb['prompt'] // 1024}K, largest batch"
+        _pair_link_panel(axes[2], g, "tok_s_per_gpu", pb, where, others="top panels")
+        _pair_latency_panel(axes[3], g, "tok_s_per_gpu", pb, where)
+        axes[2].legend_.set_loc("lower right")
         axes[0].set_xscale("log", base=2)
-        g = f[f.prompt == pb["prompt"]]
-        limits = {int(g.b_max_single_gpu.iloc[0]), int(g.b_max_attention_gpu.iloc[0])}
+        limits = _pair_limits(g2k)
         # Tick every grid batch except those too close to a design's limit to read; keep the limits.
-        bt = sorted(limits | {int(b) for b in g.batch.unique() if all(max(b, l) / min(b, l) >= 1.6 for l in limits)})
-        axes[0].set_xticks(bt, [str(b) for b in bt], fontsize=9)
-        axes[0].xaxis.set_minor_formatter(matplotlib.ticker.NullFormatter())
+        bt = sorted(limits | {int(b) for b in g2k.batch.unique() if all(max(b, l) / min(b, l) >= 1.6 for l in limits)})
+        _batch_ticks(axes[0], bt)
         axes[0].set_xlim(0.8, max(limits) * 2.6)
         axes[0].set_xlabel(f"batch (prompt {pb['prompt'] // 1024}K)")
         axes[1].set_xscale("log", base=2)
@@ -1031,15 +1061,13 @@ def fig_pair_throughput():
         axes[1].set_xticks(xt, [f"{p // 1024}K" for p in xt])
         axes[1].xaxis.set_minor_formatter(matplotlib.ticker.NullFormatter())
         axes[1].set_xlabel("prompt length (each design at its largest batch)")
-        axes[2].set_xticks(range(len(links)), [f"{bw:g} GB/s\n{lat:g} µs" for bw, lat in links])
-        axes[2].set_xlabel(f"link (prompt {pb['prompt'] // 1024}K, each design at its largest batch)")
-        for ax in (axes[0], axes[2]):
+        for ax in (axes[0], axes[2], axes[3]):
             ax.set_ylim(0, ax.get_ylim()[1] * 1.12)
         for ax in axes:
             ax.set_ylabel("tok/s per GPU")
         axes[0].legend(loc="upper left", fontsize=9)
         fig.suptitle("Throughput per GPU", x=0.01, ha="left", color=INK, fontsize=14)
-        fig.tight_layout(rect=(0, 0, 1, 0.93))
+        fig.tight_layout(rect=(0, 0, 1, 0.96))
         _save_slide(fig, "pair_throughput.png")
 
 
@@ -1052,7 +1080,7 @@ def fig_pair_ttft():
 
 
 def main():
-    for fn in (fig_c1, fig_mn, fig_c2, fig_c3, fig_c5, fig_c7, fig_c8, fig_v2, fig_c9,
+    for fn in (fig_mn, fig_c2, fig_c3, fig_c5, fig_c7, fig_c8, fig_v2, fig_c9,
                fig_slide_scorecard, fig_slide_prompt, fig_slide_link, fig_slide_capacity, fig_slide_required_table,
                fig_story_1_batch, fig_story_2_tpot, fig_story_3_ttft, fig_story_4_throughput,
                fig_pair_tpot, fig_pair_ttft, fig_pair_throughput):
