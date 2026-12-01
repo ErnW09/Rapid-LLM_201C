@@ -1,4 +1,4 @@
-# Model: Qwen3-30B-A3B variant with fewer, larger experts (Project 1, validation V2). Not a real model.
+# Model: Qwen3-30B-A3B variant with fewer, larger experts (Project 1, validation). Not a real model.
 # Source: course_project/qwen3_30b_a3b_inf.yaml, unchanged except the moe block: 128 experts x 768, top-8
 # -> 16 experts x 6144, top-1. Total expert parameters (16 x 6144 = 128 x 768) and active expert
 # parameters per token (1 x 6144 = 8 x 768) are the same, and so are the tokens per expert, but there are

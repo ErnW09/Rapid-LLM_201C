@@ -1,6 +1,4 @@
 """Project 1 (AFD): the composition script (afd_compose.py) agrees with the simulator where it must.
-
-See docs/proposed_ffn_parallelism.md ("Tests") and decision 9 in docs/proposed_studies.md.
 """
 
 import math
@@ -110,7 +108,7 @@ def test_dp_ep_runs_attention_on_half_the_sequences():
     assert p.gpus == 2 and p.batch_total == 64
 
 
-# ---------------------------------------------------------------------------- C7 TTFT (decision 14)
+# ---------------------------------------------------------------------------- TTFT
 
 def _point(first_s, last_s, batch=100):
     return ac.Point("single", "test", 1, batch, first_s, last_s, {})
@@ -126,7 +124,7 @@ def _split(tau, head, emb=0.0004, layers=48):
     (0.1e9, 0.030, 0.001),  # slow link (1 s per layer): the link sets the pace
 ])
 def test_pool_ttft_waits_for_the_prefill_the_streamed_kv_and_one_average_step(monkeypatch, bw, tau, head):
-    # Decision 16: the prefill GPU sends each layer's KV for its whole prefill batch as soon as the
+    # the prefill GPU sends each layer's KV for its whole prefill batch as soon as the
     # layer is done; every request of the batch waits the part of the stream prefill doesn't hide.
     p = _point(0.050, 0.070)
     link = (bw, 20e-6)

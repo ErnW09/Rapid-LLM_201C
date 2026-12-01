@@ -13,22 +13,22 @@ def test_every_study_is_a_step():
     names = [s.name for s in ra.STEPS]
     compose = {k for k in vars(ac) if k.startswith("study_") and k.count("_") == 1}
     assert {f"study_{n}" for n in names} >= compose, "a study in afd_compose.py has no step"
-    assert {"r", "v1", "v2", "plots"} <= set(names)
-    for n in ("v1", "v2"):
+    assert {"required", "slide_numbers", "validation", "plots"} <= set(names)
+    for n in ("slide_numbers", "validation"):
         assert callable(getattr(sw, f"study_{n}"))
     assert len(names) == len(set(names))
 
 
 def test_select_keeps_canonical_order():
-    names = [s.name for s in ra.select(ra.STEPS, ["c9", "r", "c1"], None)]
-    assert names == ["r", "c1", "c9"]
-    assert "c7" not in [s.name for s in ra.select(ra.STEPS, None, ["c7"])]
+    names = [s.name for s in ra.select(ra.STEPS, ["gain_end", "required", "two_gpu"], None)]
+    assert names == ["required", "two_gpu", "gain_end"]
+    assert "eight_gpu" not in [s.name for s in ra.select(ra.STEPS, None, ["eight_gpu"])]
     with pytest.raises(SystemExit):
         ra.select(ra.STEPS, ["c99"], None)
     with pytest.raises(SystemExit):
         ra.select(ra.STEPS, None, ["c99"])
     with pytest.raises(SystemExit):
-        ra.select(ra.STEPS, ["c1"], ["c1"])
+        ra.select(ra.STEPS, ["two_gpu"], ["two_gpu"])
 
 
 def _steps(log):

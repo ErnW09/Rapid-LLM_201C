@@ -1,4 +1,4 @@
-"""Project 1 (AFD), C6: each what-if hardware file differs from its source only where it says.
+"""Project 1 (AFD), the hardware study: each what-if hardware file differs from its source only where it says.
 
 The shared hardware configs are never edited (PROJECTS.md). What-ifs are new files in
 configs/hardware-config/afd_whatif/, and this test is what lets a reader trust them.

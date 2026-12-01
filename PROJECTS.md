@@ -3,7 +3,7 @@
 Repository: https://github.com/gkarfakis19/Rapid-LLM (branch `course`)
 
 **Before you start, read [COURSE_README.md](COURSE_README.md).** It lists the helpers we added to
-RAPID-LLM for these projects and where each project starts in the code. [README.md](README.md)
+RAPID-LLM for these projects and where each project starts in the code. [RAPID_LLM_README.md](RAPID_LLM_README.md)
 covers setup and running a config.
 
 Each project adds one idea from current LLM serving or model design to RAPID-LLM. First, run

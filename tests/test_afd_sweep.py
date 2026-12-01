@@ -1,4 +1,4 @@
-"""Project 1 (AFD), P5: the sweep driver reads the simulator correctly.
+"""Project 1 (AFD): the sweep driver reads the simulator correctly.
 
 afd_sweep.py is the only way the case studies get numbers, so these tests pin it to the simulator:
 the in-process breakdown equals a direct call, cached timing objects don't leak state between
@@ -99,18 +99,18 @@ def test_parse_run_output():
     assert p["sim_ttft_s"] == 2.67
 
 
-def test_r1_ttft_is_the_simulators_prefill_plus_first_decode_step():
+def test_required_ttft_is_the_simulators_prefill_plus_first_decode_step():
     # inference_timing.calc_total_inference_time: TTFT = prefill + decode step 0 (one GPU: no handoff).
-    row = sw.r1_row(sw.Setup(), 32, sw.parse_run_output(CANNED))
+    row = sw.required_row(sw.Setup(), 32, sw.parse_run_output(CANNED))
     assert row["ttft_s"] == pytest.approx(2.5209 + 0.1524110, rel=1e-12)
     assert row["kv_handoff_exposed_s"] == 0.0
     assert row["step_avg_ms"] == pytest.approx(39.0769 / 256 * 1e3, rel=1e-12)
 
 
-def test_r1_row_refuses_a_ttft_that_disagrees_with_run_perf():
+def test_required_row_refuses_a_ttft_that_disagrees_with_run_perf():
     res = sw.parse_run_output(CANNED.replace("first token: 2.67s", "first token: 2.52s"))
     with pytest.raises(RuntimeError, match="TTFT"):
-        sw.r1_row(sw.Setup(), 32, res)
+        sw.required_row(sw.Setup(), 32, res)
 
 
 def test_regenerated_results_do_not_mark_the_code_dirty():

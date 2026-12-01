@@ -1,7 +1,7 @@
-"""Project 1 (AFD): compose decode designs from the simulator's per-layer terms (P4).
+"""Project 1 (AFD): compose decode designs from the simulator's per-layer terms.
 
 Every design's decode step is built from ``afd_sweep.breakdown`` terms, with one set of
-communication rules for all of them (decision 9 in docs/proposed_studies.md):
+communication rules for all of them:
 
 * AFD m:n, fan-out: each token's hidden state goes from its attention GPU straight to every FFN GPU
   that holds one of its k experts, once per GPU (d(n) copies), and the latency is paid once per
@@ -39,7 +39,7 @@ import afd_sweep as sw
 from inference_timing import prefill_kv_segments, streamed_kv_handoff
 
 E_DEFAULT, K_DEFAULT = 128, 8
-GEMM_BAND_TOKENS_PER_EXPERT = 128  # see docs/proposed_ffn_parallelism.md (limitation)
+GEMM_BAND_TOKENS_PER_EXPERT = 128  # above this, tokens per expert leave the memory-bound band (flagged only)
 
 
 # ---------------------------------------------------------------------------- routing statistics
@@ -90,7 +90,7 @@ def terms(setup: sw.Setup, batch: int, step: str) -> Dict[str, float]:
 def _no_link(setup: sw.Setup) -> sw.Setup:
     """The same setup on the default AFD link. The simulator's per-layer terms (other than tc and the
     composed layer time) and the decode memory do not depend on the AFD link, so keying them on one
-    link avoids building a new timing object for every link value a sweep visits (C9)."""
+    link avoids building a new timing object for every link value a sweep visits."""
     default = sw.Setup()
     return setup.with_(link_bw_GBps=default.link_bw_GBps, link_latency_us=default.link_latency_us)
 
@@ -288,8 +288,8 @@ def _grid(limit: int) -> List[int]:
     return sorted({b for b in B_GRID if b <= limit} | {limit})
 
 
-def study_c1(out: Path = sw.RESULTS / "c1") -> Path:
-    """C1: tok/s per GPU vs ms per token for every 2-GPU design (and one GPU), stock and realism."""
+def study_two_gpu(out: Path = sw.RESULTS / "two_gpu") -> Path:
+    """Two GPUs: tok/s per GPU vs ms per token for every 2-GPU design (and one GPU), stock and realism."""
     rows = []
     for real in (False, True):
         base = sw.Setup(switches=sw.realism(real))
@@ -318,8 +318,8 @@ def study_c1(out: Path = sw.RESULTS / "c1") -> Path:
     return sw.write_csv(rows, out / "frontier.csv")
 
 
-def study_c2(out: Path = sw.RESULTS / "c2") -> Path:
-    """C2: context length. Each system at its largest batch; first/last step; realism and stock."""
+def study_context(out: Path = sw.RESULTS / "context") -> Path:
+    """Context length. Each system at its largest batch; first/last step; realism and stock."""
     rows = []
     for real in (False, True):
         for prompt in (1024, 2048, 8192, 32768):
@@ -336,8 +336,8 @@ def study_c2(out: Path = sw.RESULTS / "c2") -> Path:
     return sw.write_csv(rows, out / "context.csv")
 
 
-def study_c3(out: Path = sw.RESULTS / "c3") -> Path:
-    """C3: link latency x bandwidth for the AFD pair at B = 32 and at B_max (stock and realism)."""
+def study_link(out: Path = sw.RESULTS / "link") -> Path:
+    """Link latency x bandwidth for the AFD pair at B = 32 and at B_max (stock and realism)."""
     rows = []
     for real in (False, True):
         base = sw.Setup(switches=sw.realism(real))
@@ -360,7 +360,7 @@ def dp_ep_bmax(base: sw.Setup, n: int) -> int:
 
 
 def study_mn(out: Path = sw.RESULTS / "mn") -> Path:
-    """F5: m attention GPUs : one FFN group of n GPUs. Realism on; stock contrast at B = 32 and B_max.
+    """m attention GPUs : one FFN group of n GPUs. Realism on; stock contrast at B = 32 and B_max.
 
     Baselines at the same GPU counts: DP attention + EP over n = 2, 4, 8, 16 GPUs (composed, same
     transfer rules), each up to its own largest batch.
@@ -390,13 +390,13 @@ def study_mn(out: Path = sw.RESULTS / "mn") -> Path:
     return sw.write_csv(rows, out / "mn.csv")
 
 
-# ---------------------------------------------------------------------------- C5 micro-batches
+# ---------------------------------------------------------------------------- micro-batches
 
 def afd_microbatched(base: sw.Setup, m: int, batch: int, micro: int, transfer: str = "fanout") -> Point:
     """m:1 AFD with ``micro`` micro-batches taking turns (ping-pong), batch sequences per attention GPU.
 
-    Per layer: max(tA(b) + 2 tc(b) + tF(b), micro x max(tA(b), tF(b), tc(b))) with b = batch / micro
-    (the formula in docs/current_state.md). Each micro-batch re-reads the expert weights, so tF(b) is
+    Per layer: max(tA(b) + 2 tc(b) + tF(b), micro x max(tA(b), tF(b), tc(b))) with b = batch / micro.
+    Each micro-batch re-reads the expert weights, so tF(b) is
     taken from the simulator at the micro-batch size, not scaled down from tF(batch).
     """
     b = batch // micro
@@ -419,8 +419,8 @@ def afd_microbatched(base: sw.Setup, m: int, batch: int, micro: int, transfer: s
                  {"m": m, "n": 1, "micro": micro, "tA_us": tA * 1e6, "tF_us": tF * 1e6, "tc_us": tc * 1e6})
 
 
-def study_c5(out: Path = sw.RESULTS / "c5") -> Path:
-    """C5: what micro-batching costs, against the no-overlap time and the perfect-overlap bound."""
+def study_microbatch(out: Path = sw.RESULTS / "microbatch") -> Path:
+    """What micro-batching costs, against the no-overlap time and the perfect-overlap bound."""
     rows = []
     for real in (False, True):
         base = sw.Setup(switches=sw.realism(real))
@@ -439,10 +439,10 @@ def study_c5(out: Path = sw.RESULTS / "c5") -> Path:
     return sw.write_csv(rows, out / "microbatch.csv")
 
 
-# ---------------------------------------------------------------------------- C6 mixed hardware
+# ---------------------------------------------------------------------------- mixed hardware
 
-def study_c6(out: Path = sw.RESULTS / "c6") -> Path:
-    """C6: attention side on one GPU type, FFN side on another (AFD 1:1 and 4:1), realism and stock."""
+def study_hardware(out: Path = sw.RESULTS / "hardware") -> Path:
+    """Attention side on one GPU type, FFN side on another (AFD 1:1 and 4:1), realism and stock."""
     rows = []
     pairs = [("a100", "a100"), ("a100", "h100"), ("h100", "a100"), ("h100", "h100"),
              ("a100_2x_capacity", "a100"), ("a100", "a100_3x_bandwidth"), ("a100_2x_capacity", "a100_3x_bandwidth")]
@@ -461,14 +461,14 @@ def study_c6(out: Path = sw.RESULTS / "c6") -> Path:
     return sw.write_csv(rows, out / "mixed_hardware.csv")
 
 
-# ---------------------------------------------------------------------------- C7 pools of 8 GPUs
+# ---------------------------------------------------------------------------- pools of 8 GPUs
 #
-# TTFT follows the simulator (inference_timing.calc_total_inference_time, and R1): prefill emits no
+# TTFT follows the simulator (inference_timing.calc_total_inference_time): prefill emits no
 # token, and the first token comes out of the first decode step the request takes part in. It is
 # counted from the moment the request is admitted into a batch; there is no queueing before that.
 #
 # * Pool (prefill GPUs + decode units): T_prefill(own prefill batch) + KV wait + one decode step.
-#   The KV handoff is streamed layer by layer (decision 16, ``kv_handoff_exposed``): the prefill GPU
+#   The KV handoff is streamed layer by layer (``kv_handoff_exposed``): the prefill GPU
 #   sends each layer's KV for its whole prefill batch (alpha + B_P * S * KV bytes per token per layer
 #   / bw) as soon as that layer is done, while it computes the next layer. The KV wait is the part
 #   prefill does not hide; every request of the prefill batch has the same wait. The link is taken to
@@ -484,7 +484,7 @@ def study_c6(out: Path = sw.RESULTS / "c6") -> Path:
 # pools, static batches on the unified GPUs, as in their throughput formulas.
 
 KV_HANDOFF_SETUPS = ("2P+6D", "2P+3A+3F")
-# Prefill batch candidates per prompt length (C7, C9); the largest that fits in memory is used.
+# Prefill batch candidates per prompt length (8-GPU and gain-end studies); the largest that fits is used.
 PREFILL_CANDIDATES = {1024: (4, 8, 16, 24, 32, 48, 64), 32768: (1, 2)}
 
 
@@ -515,7 +515,7 @@ def kv_layer_message_s(base: sw.Setup, prompt: int, batch: int, link: Tuple[floa
 
 def kv_handoff_exposed(base: sw.Setup, prompt: int, chunks: List[int], split: Dict[str, object],
                        link: Tuple[float, float]) -> float:
-    """Decision 16: the streamed KV handoff's time after prefill ends, for prefill chunks of ``chunks``
+    """The streamed KV handoff's time after prefill ends, for prefill chunks of ``chunks``
     prompts run one after another on one prefill GPU, each with ``split``'s times (as the chunked
     prefill time counts every chunk as a full one). Each layer's KV leaves as soon as the layer is
     done; the link carries one message at a time (inference_timing.streamed_kv_handoff)."""
@@ -622,8 +622,8 @@ def unified_system(base: sw.Setup, prompt: int, output: int, unit: str, p_batch:
             **unified_ttft(t_fill, p.first_s), "kv_layer_message_s": 0.0, "ms_per_token": p.avg_s * 1e3}
 
 
-def study_c7(out: Path = sw.RESULTS / "c7") -> Path:
-    """C7: 8 GPUs, four named setups plus a search over every split, on the slides' 16-point grid."""
+def study_eight_gpu(out: Path = sw.RESULTS / "eight_gpu") -> Path:
+    """8 GPUs: four named setups plus a search over every split, on the slides' 16-point grid."""
     rows = []
     cands_for = PREFILL_CANDIDATES
     prefill_runs([(sw.Setup(prompt=p, switches=sw.realism(r), hw=hw), b)
@@ -656,10 +656,10 @@ def study_c7(out: Path = sw.RESULTS / "c7") -> Path:
     return sw.write_csv(rows, out / "pools.csv")
 
 
-# ---------------------------------------------------------------------------- C8 dense model
+# ---------------------------------------------------------------------------- dense model
 
-def study_c8(out: Path = sw.RESULTS / "c8") -> Path:
-    """C8: dense Llama-3.1-8B. Largest batch per side, then the C1 frontier against 2-GPU baselines.
+def study_dense(out: Path = sw.RESULTS / "dense") -> Path:
+    """Dense Llama-3.1-8B. Largest batch per side, then the 2-GPU frontier against 2-GPU baselines.
 
     The realism switches only change MoE layers, so a dense model has one setting. DP attention + EP
     does not apply (no experts); TP2 has no MoE dispatch to correct.
@@ -691,7 +691,7 @@ def study_c8(out: Path = sw.RESULTS / "c8") -> Path:
     return sw.write_csv(rows, out / "dense.csv")
 
 
-# ---------------------------------------------------------------------------- C9 where the gain ends
+# ---------------------------------------------------------------------------- where the gain ends
 #
 # The slide asks where the gain ends as transfer time or prompt length grows. "Gain" is measured
 # three ways:
@@ -702,20 +702,20 @@ def study_c8(out: Path = sw.RESULTS / "c8") -> Path:
 #   tc = alpha + B x H x 2 B / bw, so G_dec is swept and crossed over in tc, then converted to the
 #   latency (at a given bandwidth) or the bandwidth (at a given latency) where it ends.
 # * G_sys (8 GPUs): system tok/s per GPU of the best split with AFD decode units allowed over the
-#   best split without them (C7's search). It ends where AFD drops out of the best split.
+#   best split without them (the 8-GPU search). It ends where AFD drops out of the best split.
 # * TTFT: a disaggregated setup's mean TTFT against the unified one's. The KV handoff, streamed
-#   layer by layer (decision 16), costs nothing while the link sends one layer's KV faster than
+#   layer by layer, costs nothing while the link sends one layer's KV faster than
 #   prefill computes one layer, then grows with transfer time; the gain ends where the pool's TTFT
 #   reaches the unified TTFT.
 
 QWEN3_MAX_POSITIONS = 40_960  # Qwen3-30B-A3B: 32K prompt + 8K output natively; beyond needs YaRN
-C9_LINK_PROMPTS = (1024, 2048, 32768)
-C9_PROMPTS = (1024, 2048, 4096, 8192, 12288, 16384, 24576, 32768, 49152, 65536, 98304, 122880)
-C9_OUTPUTS = (32, 128)
+GAIN_END_LINK_PROMPTS = (1024, 2048, 32768)
+GAIN_END_PROMPTS = (1024, 2048, 4096, 8192, 12288, 16384, 24576, 32768, 49152, 65536, 98304, 122880)
+GAIN_END_OUTPUTS = (32, 128)
 SLIDE_LINKS = ((25.0, 1.0), (25.0, 20.0), (400.0, 1.0), (400.0, 20.0))  # (GB/s, us)
-C9_TC_US = (0.0, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0)
-C9_SYS_LATENCY_US = (1.0, 20.0, 100.0, 300.0, 1000.0, 3000.0)
-C9_SYS_BW_GBPS = (0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 25.0, 50.0, 100.0, 400.0)
+GAIN_END_TC_US = (0.0, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0)
+SYSTEM_LATENCY_US = (1.0, 20.0, 100.0, 300.0, 1000.0, 3000.0)
+SYSTEM_BW_GBPS = (0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 25.0, 50.0, 100.0, 400.0)
 _FREE_BW_GBPS = 1e15  # makes the data term of tc vanish, so the latency alone sets tc
 
 
@@ -784,11 +784,11 @@ def _status(end: float) -> str:
     return "never gains" if end == 0.0 else ("still gains at the sweep limit" if math.isinf(end) else "ends")
 
 
-def study_c9_link(out: Path) -> Tuple[Path, Path]:
+def study_gain_end_link(out: Path) -> Tuple[Path, Path]:
     """G_dec against the per-layer transfer time, at the slide's prompts (and the required 2K)."""
     rows, ends = [], []
     for real in (False, True):
-        for prompt, output in itertools.product(C9_LINK_PROMPTS, C9_OUTPUTS):
+        for prompt, output in itertools.product(GAIN_END_LINK_PROMPTS, GAIN_END_OUTPUTS):
             base = sw.Setup(prompt=prompt, output=output, switches=sw.realism(real))
             hs = _hidden_bytes(base)
             for ov in (False, True):
@@ -803,7 +803,7 @@ def study_c9_link(out: Path) -> Tuple[Path, Path]:
                             "single_tok_s_per_gpu": s.row()["tok_per_s_per_gpu"],
                             "tA_us": p.parts["tA_us"], "tF_us": p.parts["tF_us"]}
 
-                for tc_us in C9_TC_US:
+                for tc_us in GAIN_END_TC_US:
                     rows.append(row("tc sweep", "", "", pair_gain(at_tc(base, tc_us * 1e-6), ov)))
                 for bw, lat in SLIDE_LINKS:
                     rows.append(row("slide", bw, lat, pair_gain(base.with_(link_bw_GBps=bw, link_latency_us=lat), ov)))
@@ -836,14 +836,14 @@ def prompt_end(prompts: List[int], gains: List[Optional[float]]) -> Dict[str, ob
     return {**res, "status": "still gains at the sweep limit", "prompt_end": ""}
 
 
-def study_c9_prompt(out: Path) -> Tuple[Path, Path]:
+def study_gain_end_prompt(out: Path) -> Tuple[Path, Path]:
     """G_dec against the prompt length, at the slide's four links."""
     rows, ends = [], []
     for real in (False, True):
-        for output, (bw, lat), ov in itertools.product(C9_OUTPUTS, SLIDE_LINKS, (False, True)):
+        for output, (bw, lat), ov in itertools.product(GAIN_END_OUTPUTS, SLIDE_LINKS, (False, True)):
             tag = {"realism": int(real), "output": output, "bw_GBps": bw, "latency_us": lat, "overlap": int(ov)}
             gains = []
-            for prompt in C9_PROMPTS:
+            for prompt in GAIN_END_PROMPTS:
                 base = sw.Setup(prompt=prompt, output=output, switches=sw.realism(real),
                                 link_bw_GBps=bw, link_latency_us=lat)
                 res = pair_gain(base, ov)
@@ -859,15 +859,15 @@ def study_c9_prompt(out: Path) -> Tuple[Path, Path]:
                              "afd_tok_s_per_gpu": p.row()["tok_per_s_per_gpu"],
                              "single_tok_s_per_gpu": s.row()["tok_per_s_per_gpu"],
                              "tA_us": p.parts["tA_us"], "tF_us": p.parts["tF_us"], "tc_us": p.parts["tc_us"]})
-            end = prompt_end(list(C9_PROMPTS), gains)
+            end = prompt_end(list(GAIN_END_PROMPTS), gains)
             if end.get("prompt_end"):
                 end["prompt_end_beyond_native"] = int(end["prompt_end"] + output > QWEN3_MAX_POSITIONS)
             ends.append({**tag, **end})
     return sw.write_csv(rows, out / "prompt.csv"), sw.write_csv(ends, out / "prompt_ends.csv")
 
 
-def _c9_units(base: sw.Setup, gpus: int, overlap: bool, allow_afd: bool) -> List[Tuple[str, int, int, Point]]:
-    """C7's decode-unit options (``_decode_units``), optionally without the AFD units. Only the AFD
+def _gain_end_units(base: sw.Setup, gpus: int, overlap: bool, allow_afd: bool) -> List[Tuple[str, int, int, Point]]:
+    """The 8-GPU decode-unit options (``_decode_units``), optionally without the AFD units. Only the AFD
     units depend on the AFD link, so the others are built on the default link."""
     nb = _no_link(base)
     lim = design_bmax(nb)
@@ -882,11 +882,11 @@ def _c9_units(base: sw.Setup, gpus: int, overlap: bool, allow_afd: bool) -> List
 
 def best_split(base: sw.Setup, prompt: int, output: int, overlap: bool, allow_afd: bool,
                p_batch: int, t_prefill: float) -> Dict[str, object]:
-    """C7's search over prefill pool sizes and homogeneous decode units, on base's link."""
+    """The 8-GPU search over prefill pool sizes and homogeneous decode units, on base's link."""
     link = (base.link_bw_GBps * 1e9, base.link_latency_us * 1e-6)
     best = None
     for pg in range(1, 8):
-        for unit in _c9_units(base, 8 - pg, overlap, allow_afd):
+        for unit in _gain_end_units(base, 8 - pg, overlap, allow_afd):
             r = pool_system(_no_link(base), prompt, output, pg, unit, p_batch, t_prefill, link)
             if best is None or r["tok_s_per_gpu"] > best["tok_s_per_gpu"]:
                 best = r
@@ -906,20 +906,20 @@ def _named_pool(base: sw.Setup, prompt: int, output: int, setup: str, overlap: b
     return pool_system(nb, prompt, output, 2, unit, p_batch, t_prefill, link)
 
 
-def study_c9_system(out: Path) -> Tuple[Path, Path]:
+def study_gain_end_system(out: Path) -> Tuple[Path, Path]:
     """G_sys and TTFT on 8 GPUs against the AFD link (which also carries the KV handoff), at the
     slide's prompts and outputs."""
     prefill_runs([(sw.Setup(prompt=p, switches=sw.realism(r)), b)
                   for r in (False, True) for p, cands in PREFILL_CANDIDATES.items() for b in cands])
     rows, ends = [], []
     for real in (False, True):
-        for prompt, output in itertools.product((1024, 32768), C9_OUTPUTS):
+        for prompt, output in itertools.product((1024, 32768), GAIN_END_OUTPUTS):
             base = sw.Setup(prompt=prompt, output=output, switches=sw.realism(real))
             p1, t1 = prefill_batch(base, PREFILL_CANDIDATES[prompt])
             unified = unified_system(_no_link(base), prompt, output, "single", p1, t1)
             without = best_split(base, prompt, output, False, False, p1, t1)  # tok/s does not depend on the link
             tag = {"realism": int(real), "prompt": prompt, "output": output}
-            for lat, bw in itertools.product(C9_SYS_LATENCY_US, C9_SYS_BW_GBPS):
+            for lat, bw in itertools.product(SYSTEM_LATENCY_US, SYSTEM_BW_GBPS):
                 s = base.with_(link_bw_GBps=bw, link_latency_us=lat)
                 ltag = {**tag, "bw_GBps": bw, "latency_us": lat}
                 rows.append({**ltag, "setup": "8 single (unified)", "overlap": "", **unified,
@@ -989,23 +989,23 @@ def _link_ends(f, free: float, lat_hi_us: float = 1e8, bw_lo: float = 1e-6, bw_h
 
 # The three named splits on 8 GPUs against the prompt length. The prefill batch candidates keep
 # B x S near the largest that fits (the simulator keeps logits for every prompt token).
-C9_SYS_PROMPTS = (1024, 2048, 4096, 8192, 16384, 32768)
-C9_PREFILL_CANDIDATES = {1024: PREFILL_CANDIDATES[1024], 2048: (4, 8, 16, 24, 32), 4096: (2, 4, 8, 12, 16),
+SYSTEM_PROMPTS = (1024, 2048, 4096, 8192, 16384, 32768)
+GAIN_END_PREFILL_CANDIDATES = {1024: PREFILL_CANDIDATES[1024], 2048: (4, 8, 16, 24, 32), 4096: (2, 4, 8, 12, 16),
                          8192: (1, 2, 4, 6, 8), 16384: (1, 2, 3, 4), 32768: PREFILL_CANDIDATES[32768]}
-C9_SYS_PROMPT_LINKS = ((400.0, 1.0), (25.0, 20.0))  # the slide's fastest and slowest link
+SYSTEM_PROMPT_LINKS = ((400.0, 1.0), (25.0, 20.0))  # the slide's fastest and slowest link
 
 
-def study_c9_system_prompt(out: Path) -> Path:
+def study_gain_end_system_prompt(out: Path) -> Path:
     """Unified, P/D and three pools (plus the best split) on 8 GPUs against the prompt length."""
     prefill_runs([(sw.Setup(prompt=p, switches=sw.realism(r)), b)
-                  for r in (False, True) for p, cands in C9_PREFILL_CANDIDATES.items() for b in cands])
+                  for r in (False, True) for p, cands in GAIN_END_PREFILL_CANDIDATES.items() for b in cands])
     rows = []
     for real in (False, True):
-        for prompt, output in itertools.product(C9_SYS_PROMPTS, C9_OUTPUTS):
+        for prompt, output in itertools.product(SYSTEM_PROMPTS, GAIN_END_OUTPUTS):
             base = sw.Setup(prompt=prompt, output=output, switches=sw.realism(real))
-            p1, t1 = prefill_batch(base, C9_PREFILL_CANDIDATES[prompt])
+            p1, t1 = prefill_batch(base, GAIN_END_PREFILL_CANDIDATES[prompt])
             unified = unified_system(_no_link(base), prompt, output, "single", p1, t1)
-            for bw, lat in C9_SYS_PROMPT_LINKS:
+            for bw, lat in SYSTEM_PROMPT_LINKS:
                 s = base.with_(link_bw_GBps=bw, link_latency_us=lat)
                 tag = {"realism": int(real), "prompt": prompt, "output": output, "bw_GBps": bw, "latency_us": lat}
                 rows.append({**tag, "setup": "8 single (unified)", "overlap": "", **unified})
@@ -1021,7 +1021,7 @@ def study_c9_system_prompt(out: Path) -> Path:
     return sw.write_csv(rows, out / "system_prompt.csv")
 
 
-def study_c9_tpot(out: Path) -> Path:
+def study_gain_end_tpot(out: Path) -> Path:
     """Decode time per token of each architecture at one fixed batch, on the slide's four links.
 
     The batch is the largest every architecture can hold per decode worker: one GPU's largest batch
@@ -1030,7 +1030,7 @@ def study_c9_tpot(out: Path) -> Path:
     """
     rows = []
     for real in (False, True):
-        for prompt, output in itertools.product((1024, 32768), C9_OUTPUTS):
+        for prompt, output in itertools.product((1024, 32768), GAIN_END_OUTPUTS):
             base = sw.Setup(prompt=prompt, output=output, switches=sw.realism(real))
             nb = _no_link(base)
             batch = bmax(nb.with_(side="both"))
@@ -1047,57 +1047,57 @@ def study_c9_tpot(out: Path) -> Path:
     return sw.write_csv(rows, out / "tpot.csv")
 
 
-def study_c9(out: Path = sw.RESULTS / "c9") -> Path:
-    """C9: where the gain ends as transfer time or prompt length grows (the slide's red line)."""
-    study_c9_link(out)
-    study_c9_prompt(out)
-    study_c9_system(out)
-    study_c9_system_prompt(out)
-    study_c9_tpot(out)
+def study_gain_end(out: Path = sw.RESULTS / "gain_end") -> Path:
+    """Where the gain ends as transfer time or prompt length grows (the slide's red line)."""
+    study_gain_end_link(out)
+    study_gain_end_prompt(out)
+    study_gain_end_system(out)
+    study_gain_end_system_prompt(out)
+    study_gain_end_tpot(out)
     return out
 
 
-# ---------------------------------------------------------------------------- C10 the 1A + 1F pair
+# ---------------------------------------------------------------------------- the 1A + 1F pair
 #
 # TTFT and TPOT of one attention GPU + one FFN GPU (the PROJECTS.md setup), with and without overlap,
 # against batch, prompt, output and link, next to one GPU at the same batch.
 #
-# * TPOT: mean of the first and last decode steps (the step time is linear in context), as R1's
+# * TPOT: mean of the first and last decode steps (the step time is linear in context), as the required evaluation's
 #   decode time / O.
-# * TTFT (as R1 and run_perf.py; decision 16): prefill + the exposed KV handoff + the first decode
+# * TTFT (as the required evaluation and run_perf.py): prefill + the exposed KV handoff + the first decode
 #   step, with a static batch: decoding starts when the whole batch is prefilled and its KV has
-#   landed. A batch larger than the largest prefill candidate (C9_PREFILL_CANDIDATES) is prefilled in
+#   landed. A batch larger than the largest prefill candidate (GAIN_END_PREFILL_CANDIDATES) is prefilled in
 #   ceil(B / B_P) chunks of B_P, the largest candidate that fits in memory (the simulator keeps
-#   logits for every prompt token), as in C7's unified. Batches up to the largest candidate are
-#   prefilled in one run, as R1 does at B = 32 (``prefill_fits_one_gpu`` = 0 when that run is over
+#   logits for every prompt token), as in the 8-GPU unified setup. Batches up to the largest candidate are
+#   prefilled in one run, as the required evaluation does at B = 32 (``prefill_fits_one_gpu`` = 0 when that run is over
 #   memory).
 # * AFD is three GPUs, prefill + attention + FFN: the prefill GPU streams each layer's KV to the
 #   attention GPU over the AFD link while it computes the next layer, chunk after chunk
 #   (``kv_handoff_exposed``). One GPU prefills its own batch, with no handoff.
-# * tok/s per GPU counts decode GPUs only (decision 15).
+# * tok/s per GPU counts decode GPUs only.
 
-C10_PROMPTS = (1024, 2048, 4096, 8192, 16384, 32768)
-C10_OUTPUTS = (32, 128, 256)
-C10_BATCHES = (1, 8, 32, 64, 128, 256, 512)
+PAIR_PROMPTS = (1024, 2048, 4096, 8192, 16384, 32768)
+PAIR_OUTPUTS = (32, 128, 256)
+PAIR_BATCHES = (1, 8, 32, 64, 128, 256, 512)
 # Every bandwidth at every latency, down to where the transfer stops hiding behind compute (it
 # includes the slide's four links), plus the required 100 GB/s / 5 µs.
-C10_BANDWIDTHS_GBPS = (0.1, 0.25, 0.5, 1.0, 2.5, 10.0, 25.0, 100.0, 400.0)
-C10_LATENCIES_US = (1.0, 10.0, 20.0)
-C10_REQUIRED_LINK = (100.0, 5.0)
+PAIR_BANDWIDTHS_GBPS = (0.1, 0.25, 0.5, 1.0, 2.5, 10.0, 25.0, 100.0, 400.0)
+PAIR_LATENCIES_US = (1.0, 10.0, 20.0)
+PAIR_REQUIRED_LINK = (100.0, 5.0)
 DP_EP_DESIGN = "DP attention + EP2"
 R_PROMPT_2K = 2048  # the link panels' prompt
 # Latency alone at the required 100 GB/s, for the latency panel.
-C10_LAT_SWEEP_US = (0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0)
-C10_LINKS = tuple(dict.fromkeys(tuple(itertools.product(C10_BANDWIDTHS_GBPS, C10_LATENCIES_US)) + (C10_REQUIRED_LINK,)
-                                + tuple((C10_REQUIRED_LINK[0], lat) for lat in C10_LAT_SWEEP_US)))
+PAIR_LAT_SWEEP_US = (0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0)
+PAIR_LINKS = tuple(dict.fromkeys(tuple(itertools.product(PAIR_BANDWIDTHS_GBPS, PAIR_LATENCIES_US)) + (PAIR_REQUIRED_LINK,)
+                                + tuple((PAIR_REQUIRED_LINK[0], lat) for lat in PAIR_LAT_SWEEP_US)))
 
 
-def c10_batches(base: sw.Setup) -> Tuple[List[int], int]:
+def pair_batches(base: sw.Setup) -> Tuple[List[int], int]:
     """The batch grid up to the attention GPU's largest batch. Both largest batches (the attention
     GPU's and one GPU's) are included, so each design's best throughput is on the grid."""
     lim = bmax(_no_link(base).with_(side="attention"))
     lim_single = bmax(_no_link(base).with_(side="both"))
-    return sorted({b for b in C10_BATCHES if b <= lim} | {lim, min(lim_single, lim)}), lim
+    return sorted({b for b in PAIR_BATCHES if b <= lim} | {lim, min(lim_single, lim)}), lim
 
 
 def chunked_prefill(batch: int, p_batch: int, t_p_batch: float, t_small: Optional[float]) -> Tuple[float, int, int]:
@@ -1109,19 +1109,19 @@ def chunked_prefill(batch: int, p_batch: int, t_p_batch: float, t_small: Optiona
     return chunks * t_p_batch, chunks, batch - (chunks - 1) * p_batch
 
 
-def study_c10(out: Path = sw.RESULTS / "c10") -> Path:
-    """C10: TTFT and TPOT of the 1A + 1F pair (overlap and no overlap) and of one GPU."""
+def study_pair(out: Path = sw.RESULTS / "pair") -> Path:
+    """TTFT and TPOT of the 1A + 1F pair (overlap and no overlap) and of one GPU."""
     plan, jobs = [], []
     for real in (False, True):
-        for prompt, output in itertools.product(C10_PROMPTS, C10_OUTPUTS):
+        for prompt, output in itertools.product(PAIR_PROMPTS, PAIR_OUTPUTS):
             base = sw.Setup(prompt=prompt, output=output, switches=sw.realism(real))
-            batches, lim = c10_batches(base)
+            batches, lim = pair_batches(base)
             plan.append((real, prompt, output, base, batches, lim))
-            cands = C9_PREFILL_CANDIDATES[prompt]
+            cands = GAIN_END_PREFILL_CANDIDATES[prompt]
             jobs += [(base, b) for b in cands]
             jobs += [(base, b) for b in batches if b <= cands[-1]]  # small batches: one prefill run each
             # DP attention + EP2: each GPU prefills half the batch (moe_dp=2 runs are per GPU).
-            for ep, ep_batches in _c10_dp_ep_plan(real, base):
+            for ep, ep_batches in _pair_dp_ep_plan(real, base):
                 jobs += [(ep, b) for b in cands]
                 jobs += [(ep, b // 2) for b in ep_batches if b // 2 <= cands[-1]]
     prefill_runs(jobs)
@@ -1129,7 +1129,7 @@ def study_c10(out: Path = sw.RESULTS / "c10") -> Path:
     for real, prompt, output, base, batches, lim in plan:
         nb = _no_link(base)
         lim_single = bmax(nb.with_(side="both"))
-        cands = C9_PREFILL_CANDIDATES[prompt]
+        cands = GAIN_END_PREFILL_CANDIDATES[prompt]
         p_batch, t_p = prefill_batch(base, cands)
         for b in batches:
             t_small, fits = prefill(base, b) if b <= cands[-1] else (None, True)
@@ -1150,7 +1150,7 @@ def study_c10(out: Path = sw.RESULTS / "c10") -> Path:
                              "ttft_s": t_pre + p.first_s, "kv_handoff_exposed_s": 0.0,
                              "kv_layer_message_s": 0.0, "tok_s": b / p.avg_s, "tok_s_per_gpu": b / p.avg_s,
                              "tA_us": p.parts["tA_us"], "tF_us": p.parts["tF_us"], "tc_us": 0.0})
-            for bw, lat in C10_LINKS:
+            for bw, lat in PAIR_LINKS:
                 s = base.with_(link_bw_GBps=bw, link_latency_us=lat)
                 link = (bw * 1e9, lat * 1e-6)
                 exposed = kv_handoff_exposed(nb, prompt, chunk_sizes, split, link)
@@ -1162,40 +1162,40 @@ def study_c10(out: Path = sw.RESULTS / "c10") -> Path:
                                  "ttft_s": t_pre + exposed + p.first_s, "kv_handoff_exposed_s": exposed,
                                  "kv_layer_message_s": message, "tok_s": b / p.avg_s, "tok_s_per_gpu": b / p.avg_s / 2,
                                  "tA_us": p.parts["tA_us"], "tF_us": p.parts["tF_us"], "tc_us": p.parts["tc_us"]})
-        rows += _c10_dp_ep_rows(real, prompt, output, base, lim, lim_single)
+        rows += _pair_dp_ep_rows(real, prompt, output, base, lim, lim_single)
     return sw.write_csv(rows, out / "pair.csv")
 
 
-def c10_dp_ep_batches(base: sw.Setup) -> Tuple[List[int], int]:
-    """DP attention + EP2 batches (sequences on both GPUs, even): the C10 grid and 2, up to its limit."""
+def pair_dp_ep_batches(base: sw.Setup) -> Tuple[List[int], int]:
+    """DP attention + EP2 batches (sequences on both GPUs, even): the pair grid and 2, up to its limit."""
     lim = design_bmax(_no_link(base))["dp_ep2"]
-    return sorted({b for b in C10_BATCHES + (2,) if b % 2 == 0 and b <= lim} | {lim}), lim
+    return sorted({b for b in PAIR_BATCHES + (2,) if b % 2 == 0 and b <= lim} | {lim}), lim
 
 
-def _c10_dp_ep_plan(real: bool, base: sw.Setup) -> List[Tuple[sw.Setup, List[int]]]:
+def _pair_dp_ep_plan(real: bool, base: sw.Setup) -> List[Tuple[sw.Setup, List[int]]]:
     """DP attention + EP2's runs: (setup with its EP link set, batches). Its all-to-all uses the same
     link as the AFD pair. Every batch at the required link (the batch and prompt panels); at the
     other links only batch 32 and its largest batch, at prompt 2K, realism on (the link panels)."""
-    batches, lim = c10_dp_ep_batches(base)
+    batches, lim = pair_dp_ep_batches(base)
     plan = []
-    for bw, lat in C10_LINKS:
+    for bw, lat in PAIR_LINKS:
         ep = base.with_(moe_dp=2, ep_bw_GBps=bw, ep_latency_us=lat)
-        if (bw, lat) == C10_REQUIRED_LINK:
+        if (bw, lat) == PAIR_REQUIRED_LINK:
             plan.append((ep, batches))
         elif real and base.prompt == R_PROMPT_2K:
             plan.append((ep, sorted({b for b in (32, lim) if b <= lim})))
     return plan
 
 
-def _c10_dp_ep_rows(real: bool, prompt: int, output: int, base: sw.Setup, lim_att: int, lim_single: int) -> List[Dict]:
+def _pair_dp_ep_rows(real: bool, prompt: int, output: int, base: sw.Setup, lim_att: int, lim_single: int) -> List[Dict]:
     """DP attention + EP2 next to the pair, on the same link. Each GPU prefills half the batch (the
     simulator's moe_dp=2 run with its EP link set to the swept link, chunked like the others), then
     decodes it (composed dp_ep, its all-to-all priced on the same link)."""
     nb = _no_link(base)
-    _, lim = c10_dp_ep_batches(base)
-    cands = C9_PREFILL_CANDIDATES[prompt]
+    _, lim = pair_dp_ep_batches(base)
+    cands = GAIN_END_PREFILL_CANDIDATES[prompt]
     rows = []
-    for ep, batches in _c10_dp_ep_plan(real, base):
+    for ep, batches in _pair_dp_ep_plan(real, base):
         bw, lat = ep.ep_bw_GBps, ep.ep_latency_us
         p_batch, t_p = prefill_batch(ep, cands)
         for b in batches:
@@ -1216,8 +1216,8 @@ def _c10_dp_ep_rows(real: bool, prompt: int, output: int, base: sw.Setup, lim_at
 
 
 def main(argv: Optional[List[str]] = None) -> None:
-    studies = {"c1": study_c1, "c2": study_c2, "c3": study_c3, "mn": study_mn, "c5": study_c5, "c6": study_c6,
-               "c7": study_c7, "c8": study_c8, "c9": study_c9, "c10": study_c10}
+    studies = {"two_gpu": study_two_gpu, "context": study_context, "link": study_link, "mn": study_mn, "microbatch": study_microbatch, "hardware": study_hardware,
+               "eight_gpu": study_eight_gpu, "dense": study_dense, "gain_end": study_gain_end, "pair": study_pair}
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("study", choices=sorted(studies) + ["all"])
     args = parser.parse_args(argv)

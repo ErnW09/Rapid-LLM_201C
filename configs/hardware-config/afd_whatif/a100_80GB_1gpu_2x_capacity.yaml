@@ -1,4 +1,4 @@
-# Project 1 (AFD) what-if hardware for case study C6. Not a real GPU.
+# Project 1 (AFD) what-if hardware for the mixed-hardware study. Not a real GPU.
 # Source: course_project/a100_80GB_1gpu.yaml, unchanged except tech_param.DRAM.size: 80 GB -> 160 GB.
 # Question: does HBM capacity alone (more KV cache on the attention GPU) raise AFD throughput?
 # tests/test_afd_whatif_hardware.py checks that nothing else differs from the source.

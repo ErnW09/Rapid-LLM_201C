@@ -1,4 +1,4 @@
-"""Project 1 (AFD), decision 16: the prefill GPU streams each layer's KV to the attention GPU.
+"""Project 1 (AFD): the prefill GPU streams each layer's KV to the attention GPU.
 
 AFD is three GPUs (prefill, attention, FFN). TTFT = prefill + the part of the layer-by-layer KV
 stream that prefill does not hide + decode step 0. One GPU has no handoff.
@@ -88,5 +88,5 @@ def test_simulator_ttft_adds_the_exposed_handoff_only_for_afd():
     assert "kv_handoff_exposed_s" not in single
     assert slow["total_s"] == pytest.approx(slow["prefill_s"] + slow["kv_handoff_exposed_s"] + slow["decode_s"], abs=2e-4)
     for r in (fast, slow):
-        row = sw.r1_row(sw.Setup(side="overlap"), 32, r)  # checks TTFT against run_perf's own
+        row = sw.required_row(sw.Setup(side="overlap"), 32, r)  # checks TTFT against run_perf's own
         assert row["ttft_s"] == pytest.approx(r["prefill_s"] + r["kv_handoff_exposed_s"] + r["steps"][0]["time_s"], abs=1e-3)

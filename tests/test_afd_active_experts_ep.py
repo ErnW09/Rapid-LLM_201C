@@ -1,8 +1,7 @@
-"""Project 1 (AFD), F3: moe_active_experts with the experts spread over a pool of GPUs.
+"""Project 1 (AFD): moe_active_experts with the experts spread over a pool of GPUs.
 
 Each of n GPUs holds E / n experts and receives T * k / n routed tokens; on average it touches
-(E / n) * (1 - (1 - k/E)^T) of its experts. See train_timing._moe_active_experts and
-docs/proposed_ffn_parallelism.md (F3).
+(E / n) * (1 - (1 - k/E)^T) of its experts. See train_timing._moe_active_experts.
 """
 
 import pytest

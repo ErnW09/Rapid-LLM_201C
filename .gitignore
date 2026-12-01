@@ -19,5 +19,5 @@ output*/
 memory-summary/
 *.et
 
-# Project 1 (AFD): figures are generated from results/*.csv on demand (decision 7)
-results/figures/
+# Project 1 (AFD): run_all.py writes every CSV and figure under results/ (only results/plot.py is code)
+results/*/

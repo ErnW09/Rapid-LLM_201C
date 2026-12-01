@@ -1,22 +1,24 @@
-"""Project 1 (AFD), P5: sweep driver and simulator access layer.
+"""Project 1 (AFD): sweep driver and simulator access layer.
 
 Three ways to get numbers out of RAPID-LLM, from fastest to slowest:
 
-* ``breakdown(...)``: the P4 per-layer decode terms (tA, tF and their parts, tc, h) for one decode
+* ``breakdown(...)``: the per-layer decode terms (tA, tF and their parts, tc, h) for one decode
   step, read in-process from ``_build_decode_transformer_results``. Milliseconds per point.
 * ``decode_peak_gib(...)`` / ``b_max(...)``: the decode memory peak (the decode half of
   ``llm_util.estimate_inference_memory``, without the slow prefill part) and the largest batch
   whose decode peak fits on the GPU. About a second per peak.
 * ``full_run(...)``: a complete ``run_perf.py`` run in a subprocess (prefill, sampled decode steps,
-  memory), parsed from its output. 15 to 60 s per run. Used for the required evaluation (R) and
+  memory), parsed from its output. 15 to 60 s per run. Used for the required evaluation and
   spot checks.
 
 Parallelism variants (``tp``, ``pp``, ``moe_dp``) are set on the parsed hardware config in memory,
 so no hardware YAML is written or edited. Every CSV row records the git commit and every input.
 
-CLI:
-    python afd_sweep.py r          # required evaluation: results/r/*.csv and tables R1-R3
-    python afd_sweep.py bmax       # largest batch per system: results/bmax/bmax.csv
+CLI (run_all.py runs these for you):
+    python afd_sweep.py required          # required evaluation: results/required/*.csv
+    python afd_sweep.py required_tables   # print its tables from those CSVs
+    python afd_sweep.py slide_numbers     # the instructor's numbers: results/slide_numbers/
+    python afd_sweep.py validation        # against published A100 measurements: results/validation/
 """
 
 from __future__ import annotations
@@ -56,8 +58,8 @@ MODELS = {
     "qwen3_16x6144_top1": "configs/model-config/afd_variants/qwen3_30b_a3b_16x6144_top1.yaml",
 }
 
-# V2 reference measurements (docs/validation_sources.md): (label, batch, prompt, output, ms per token).
-V2_MEASURED = (
+# Published A100 measurements for the validation: (label, batch, prompt, output, ms per token).
+VALIDATION_MEASURED = (
     ("A1 blog: A100-SXM4-80GB, SGLang, concurrency 2, 512 in / 128 out", 2, 512, 128, 9.10),
     ("A2 EVICT paper: A100 SXM4 80GB, SGLang, batch 1 (lengths not stated; 512/128 assumed)", 1, 512, 128, 1e3 / 144.46),
 )
@@ -69,7 +71,7 @@ HARDWARE = {
     "a100_3x_bandwidth": "configs/hardware-config/afd_whatif/a100_80GB_1gpu_3x_bandwidth.yaml",
 }
 
-# The realism setting used for conclusions (decision 3): fused MoE launch and active experts only.
+# The realism setting used for conclusions: fused MoE launch and active experts only.
 STOCK: Dict[str, bool] = {"moe_single_launch": False, "moe_active_experts": False}
 REALISM: Dict[str, bool] = {"moe_single_launch": True, "moe_active_experts": True}
 
@@ -235,7 +237,7 @@ def context_for(setup: Setup, step: str) -> int:
 
 
 def breakdown(setup: Setup, batch: int, step: str = "first", context: Optional[int] = None) -> Dict[str, float]:
-    """P4 terms for one decode step, in seconds (per layer, except h per step), plus the step time.
+    """Terms for one decode step, in seconds (per layer, except h per step), plus the step time.
 
     Returns the keys of ``afd_breakdown`` plus ``layers`` (number of layers of that kind),
     ``context`` and ``step_s`` = layers x layer + head, which is this side's decode step time.
@@ -501,16 +503,16 @@ def _fmt(v):
 
 # ---------------------------------------------------------------------------- studies
 
-def r1_row(setup: Setup, batch: int, res: Dict[str, object]) -> Dict[str, object]:
-    """One R1 row from a parsed full run.
+def required_row(setup: Setup, batch: int, res: Dict[str, object]) -> Dict[str, object]:
+    """One row of the required runs, from a parsed full run.
 
     TTFT follows the simulator (``calc_total_inference_time`` in inference_timing.py): prefill emits
     no token, so the first token comes out of decode step 0. AFD is three GPUs (prefill, attention,
-    FFN; decision 16): the prefill GPU streams each layer's KV to the attention GPU, and TTFT =
+    FFN): the prefill GPU streams each layer's KV to the attention GPU, and TTFT =
     prefill + the part of that handoff prefill does not hide + step 0. One GPU has no handoff. The O
     decode steps make the O output tokens; ms per token is decode time / O (every step, step 0
-    included), which is also what tok/s is built from. tok/s per GPU counts decode GPUs only
-    (decision 15): the prefill GPU's share is a system question (C7, C9).
+    included), which is also what tok/s is built from. tok/s per GPU counts decode GPUs only: the
+    prefill GPU's share is a system question (the 8-GPU and gain-end studies).
     """
     steps = res["steps"]
     first = steps[min(steps)]["time_s"]
@@ -520,7 +522,7 @@ def r1_row(setup: Setup, batch: int, res: Dict[str, object]) -> Dict[str, object
         first = float(res["afd"][min(res["afd"])]["step_ms"]) / 1e3
         last = float(res["afd"][max(res["afd"])]["step_ms"]) / 1e3
     avg = res["decode_s"] / setup.output
-    gpus = 1 if setup.side in ("both", "attention", "ffn") else 2  # decode GPUs (decision 15)
+    gpus = 1 if setup.side in ("both", "attention", "ffn") else 2  # decode GPUs
     handoff = float(res.get("kv_handoff_exposed_s", 0.0))
     ttft = res["prefill_s"] + handoff + first
     # run_perf.py prints the same TTFT, rounded to 10 ms.
@@ -545,14 +547,14 @@ def r1_row(setup: Setup, batch: int, res: Dict[str, object]) -> Dict[str, object
     }
 
 
-def study_r(workers: int = 6) -> Dict[str, Path]:
+def study_required(workers: int = 6) -> Dict[str, Path]:
     """Required evaluation (R): 2 outputs x 5 modes, full runs, plus per-layer terms and memory."""
     base = Setup()
     jobs = [(base.with_(output=o, side=s), R_BATCH) for o in R_OUTPUTS for s in R_SIDES]
     runs = full_runs(jobs, workers=workers)
     run_rows, layer_rows = [], []
     for setup, batch, res in runs:
-        run_rows.append(r1_row(setup, batch, res))
+        run_rows.append(required_row(setup, batch, res))
         for step_id, fields in sorted(res["afd"].items()):
             layer_rows.append({**setup.record(), "batch": batch, "step_id": step_id,
                                **{k: _num(v) for k, v in fields.items()}})
@@ -562,11 +564,11 @@ def study_r(workers: int = 6) -> Dict[str, Path]:
             s = base.with_(output=o, side=side)
             bm, info = b_max(s)
             mem_rows.append({**s.record(), "decode_peak_b32_gib": decode_peak_gib(s, R_BATCH), "b_max": bm, **info})
-    out = RESULTS / "r"
+    out = RESULTS / "required"
     return {
-        "runs": write_csv(run_rows, out / "r1_runs.csv"),
-        "layers": write_csv(layer_rows, out / "r2_layers.csv"),
-        "memory": write_csv(mem_rows, out / "r3_memory.csv"),
+        "runs": write_csv(run_rows, out / "runs.csv"),
+        "layers": write_csv(layer_rows, out / "layers.csv"),
+        "memory": write_csv(mem_rows, out / "memory.csv"),
     }
 
 
@@ -577,16 +579,16 @@ def _num(v: str):
         return v
 
 
-def r_tables(out: Path = RESULTS / "r") -> str:
-    """Markdown tables R1-R3 from the CSVs written by study_r."""
+def required_tables(out: Path = RESULTS / "required") -> str:
+    """Markdown tables the required tables from the CSVs written by study_required."""
     import pandas as pd
 
-    runs = pd.read_csv(out / "r1_runs.csv")
-    layers = pd.read_csv(out / "r2_layers.csv")
-    mem = pd.read_csv(out / "r3_memory.csv")
+    runs = pd.read_csv(out / "runs.csv")
+    layers = pd.read_csv(out / "layers.csv")
+    mem = pd.read_csv(out / "memory.csv")
     names = {"both": "Single GPU", "no_overlap": "AFD, no overlap", "overlap": "AFD, overlap",
              "attention": "Attention GPU alone", "ffn": "FFN GPU alone"}
-    lines = ["**R1: time per token** (B = 32, prompt 2048, 100 GB/s, 5 µs, stock)", "",
+    lines = ["**Time per token** (B = 32, prompt 2048, 100 GB/s, 5 µs, stock)", "",
              "| System | O | Step first / last / avg (ms) | Decode (s) | tok/s | tok/s per decode GPU | TTFT (s) |",
              "|---|---|---|---|---|---|---|"]
     for side in ("both", "no_overlap", "overlap"):
@@ -600,7 +602,7 @@ def r_tables(out: Path = RESULTS / "r") -> str:
               "simulator's prefill emits no token). AFD is three GPUs: a prefill GPU streams each layer's KV to "
               f"the attention GPU while it computes the next layer; prefill hides {hidden} here. The single GPU "
               "prefills its own batch. tok/s per decode GPU leaves out the prefill GPU.",
-              "", "**R2: per-layer terms, O = 256 (µs per layer; h in ms per step).** The terms are the same "
+              "", "**Per-layer terms, O = 256 (µs per layer; h in ms per step).** The terms are the same "
               "in every side's run; shown from the `both` run.", "",
               "| Decode step | tA (qkv / attn / out_proj / ln1) | tF (router / experts / dispatch + combine / ln2) "
               "| tc (latency + data) | h (ms) |",
@@ -613,7 +615,7 @@ def r_tables(out: Path = RESULTS / "r") -> str:
             f"{r.dispatch_us + r.combine_us:.1f} / {r.ln2_us:.1f}) | {r.tc_us:.2f} ({r.tc_lat_us:.0f} + "
             f"{r.tc_data_us:.2f}) | {r.h_us / 1e3:.3f} |")
     lines += ["", "Kernel launches in tF (stock): 9 µs × 128 experts × 2 GEMMs = 2,304 µs per layer.", "",
-              "**R3: decode memory and largest batch**", "",
+              "**Decode memory and largest batch**", "",
               "| GPU | O | Decode peak at B = 32 (GiB) | Largest batch |", "|---|---|---|---|"]
     gpu = {"both": "Single GPU", "attention": "Attention GPU", "ffn": "FFN GPU"}
     for side in ("both", "attention", "ffn"):
@@ -623,12 +625,12 @@ def r_tables(out: Path = RESULTS / "r") -> str:
     over = runs.over_capacity_gib.max()
     lines += ["", f"Footnote: the single-GPU prefill peak at B = 32 is over the 80 GiB card by {over:.2f} GiB "
               "(81.42 GiB). 18.55 GiB of it is logits for every prompt token (B × S × vocab × 2 B); with "
-              "last-token logits the peak would be about 63 GiB (hand estimate; P7 deferred)."]
+              "last-token logits the peak would be about 63 GiB (hand estimate)."]
     return "\n".join(lines)
 
 
-def study_v1() -> Path:
-    """V1: the instructor's numbers (transfer per step, memory per side), recomputed."""
+def study_slide_numbers() -> Path:
+    """The instructor's numbers (transfer per step, memory per side), recomputed."""
     rows = []
     s = Setup()
     L = 48
@@ -646,14 +648,14 @@ def study_v1() -> Path:
             kv_cache_tokens=s.seq_len, afd_side=side)
         weights = data["weight_mem_per_layer_moe"] * L + sum(data["extra_static_bytes_per_device"].values())
         rows.append({"check": label, "value": weights / 1e9, "instructor": instr})
-    return write_csv(rows, RESULTS / "v1" / "v1.csv")
+    return write_csv(rows, RESULTS / "slide_numbers" / "slide_numbers.csv")
 
 
-def study_v2() -> Path:
-    """V2: single-GPU decode step against published measurements, stock and realism, plus the
+def study_validation() -> Path:
+    """Single-GPU decode step against published measurements, stock and realism, plus the
     16-larger-experts variant that separates kernel-launch cost from weight reads."""
     rows = []
-    for label, b, prompt, output, measured in V2_MEASURED:
+    for label, b, prompt, output, measured in VALIDATION_MEASURED:
         for real in (False, True):
             s = Setup(prompt=prompt, output=output, switches=realism(real))
             f, l = breakdown(s, b, "first"), breakdown(s, b, "last")
@@ -671,24 +673,24 @@ def study_v2() -> Path:
                 rows.append({"kind": "variant", "label": sw_name, **s.record(), "batch": b,
                              "sim_ms_per_token": f["step_s"] * 1e3, "experts_us": f["experts"] * 1e6,
                              "tA_us": f["tA"] * 1e6, "tF_us": f["tF"] * 1e6})
-    return write_csv(rows, RESULTS / "v2" / "v2.csv")
+    return write_csv(rows, RESULTS / "validation" / "validation.csv")
 
 
 def main(argv: Optional[List[str]] = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("study", choices=["r", "r_tables", "v1", "v2"])
+    parser.add_argument("study", choices=["required", "required_tables", "slide_numbers", "validation"])
     parser.add_argument("--workers", type=int, default=6)
     args = parser.parse_args(argv)
-    if args.study == "r":
-        for name, path in study_r(workers=args.workers).items():
+    if args.study == "required":
+        for name, path in study_required(workers=args.workers).items():
             print(f"{name}: {path.relative_to(ROOT)}")
-        print(r_tables())
-    elif args.study == "r_tables":
-        print(r_tables())
-    elif args.study == "v1":
-        print(study_v1().relative_to(ROOT))
-    elif args.study == "v2":
-        print(study_v2().relative_to(ROOT))
+        print(required_tables())
+    elif args.study == "required_tables":
+        print(required_tables())
+    elif args.study == "slide_numbers":
+        print(study_slide_numbers().relative_to(ROOT))
+    elif args.study == "validation":
+        print(study_validation().relative_to(ROOT))
 
 
 if __name__ == "__main__":

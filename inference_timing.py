@@ -50,14 +50,14 @@ def convert_prefix(value: float) -> float:
         return f"{scaled_value:.2f}{prefixes[index]}"
 
 
-# Project 1 (AFD): sides whose TTFT includes the prefill GPU's KV handoff (decision 16).
+# Project 1 (AFD): sides whose TTFT includes the prefill GPU's KV handoff.
 AFD_KV_HANDOFF_SIDES = ("no_overlap", "overlap")
 
 
 def streamed_kv_handoff(
     segments: List[Tuple[float, float]], latency_s: float, bw_bytes_per_s: float
 ) -> Tuple[float, float]:
-    """Project 1 (AFD, decision 16): KV streamed layer by layer from the prefill GPU to the attention GPU.
+    """Project 1 (AFD): KV streamed layer by layer from the prefill GPU to the attention GPU.
 
     ``segments`` is the prefill GPU's work in order: (compute seconds, KV bytes sent when that compute
     ends), 0 bytes for work that sends nothing (embedding, output head). The link carries one message
@@ -94,10 +94,10 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
     def __init__(self, hw_config, model_config, mode, output_dir: Optional[str] = None):
         super().__init__(hw_config, model_config, mode, output_dir)
         self._raw_model_config = model_config
-        # Project 1 (AFD, P4): per-layer decode terms from the last
+        # Project 1 (AFD): per-layer decode terms from the last
         # _build_decode_transformer_results call, keyed "dense" / "moe". See afd_breakdown_line.
         self.afd_breakdown: Dict[str, Dict[str, float]] = {}
-        # Project 1 (AFD, decision 16): the prefill's embedding, per-layer and head times (seconds),
+        # Project 1 (AFD): the prefill's embedding, per-layer and head times (seconds),
         # set by calc_time, for the streamed KV handoff.
         self.prefill_split: Optional[Dict[str, object]] = None
 
@@ -600,7 +600,7 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
         # One-way transfer of the B x H hidden state (A -> F, or F -> A).
         tc_data = batch_size * self.hidden_dim * self.precision.activations / bw
         tc = lat + tc_data
-        # P4: every term of the split, per layer except h (per step). Seconds.
+        # every term of the split, per layer except h (per step). Seconds.
         self.afd_breakdown["moe" if use_moe_layer else "dense"] = {
             "B": float(batch_size),
             "seq_len": float(total_seq_len),
@@ -657,7 +657,7 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
     )
 
     def afd_breakdown_line(self, step_id: int) -> Optional[str]:
-        """Project 1 (P4): the AFD split of the last decode step built, as parseable lines.
+        """Project 1 (AFD): the AFD split of the last decode step built, as parseable lines.
 
         One line per layer kind present (Qwen3-30B-A3B has only MoE layers). ``*_us`` fields are
         per layer, except ``h_us`` (the output head, once per step). ``tc`` is the one-way
@@ -912,7 +912,7 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
                     use_moe_override=True,
                 )
 
-            # Project 1 (AFD, decision 16): the prefill split, in layer order, for the streamed KV
+            # Project 1 (AFD): the prefill split, in layer order, for the streamed KV
             # handoff. The prefill graph takes the embedding and the head from the dense breakdown.
             mask = list(getattr(self, "moe_layer_mask", []) or [])
             if moe_node_breakdown is None or len(mask) != int(self.num_layers):
@@ -1244,7 +1244,7 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
         decode_len = self.model.decode_len
         num_layers = self.num_layers
 
-        # Project 1 (AFD, decision 16): AFD is three GPUs, prefill + attention + FFN. The prefill GPU
+        # Project 1 (AFD): AFD is three GPUs, prefill + attention + FFN. The prefill GPU
         # streams each layer's KV to the attention GPU as soon as that layer is done; decode step 0
         # starts when prefill has ended and the last layer's KV has landed. Only the part of the
         # handoff that prefill does not hide is added (to TTFT and to the total).

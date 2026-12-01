@@ -2,7 +2,7 @@
 
 moe_single_launch: one kernel launch per grouped expert GEMM instead of one per expert.
 moe_active_experts: price only the experts the batch is expected to touch.
-Both are off by default. See docs/moe_realism_switches.md.
+Both are off by default.
 """
 
 from pathlib import Path
@@ -54,7 +54,7 @@ def test_active_expert_count(tokens, expected):
 
 def test_active_experts_rejects_a_pool_that_does_not_split_the_experts():
     # One GPU (pool of 1) cannot hold only 64 of the 128 experts. Expert pools are covered in
-    # tests/test_afd_active_experts_ep.py (F3).
+    # tests/test_afd_active_experts_ep.py.
     with pytest.raises(NotImplementedError):
         _timing()._moe_active_experts(32, 64)
 

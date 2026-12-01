@@ -2292,7 +2292,7 @@ class TimeCalculationLLM(TimeCalculation):
         experts on average. Returns (active experts, routed tokens per active
         expert rounded up) for one GPU.
 
-        Expert parallelism (F3, inference only): the pool of tp * moe_dp GPUs
+        Expert parallelism (inference only): the pool of tp * moe_dp GPUs
         serves the same tokens, and each GPU holds experts_per_rank = E / pool
         experts. Each GPU then touches experts_per_rank * (1 - (1 - k/E)**n)
         of its experts on average and receives n * k / pool routed tokens. This

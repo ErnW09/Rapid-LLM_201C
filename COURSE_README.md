@@ -2,7 +2,7 @@
 
 Read this before you start your project. [PROJECTS.md](PROJECTS.md) says what each project must
 build and evaluate; this file says where that lives in the code. For setup and running a config,
-see [README.md](README.md), including "How a decode step is priced".
+see [RAPID_LLM_README.md](RAPID_LLM_README.md), including "How a decode step is priced".
 
 All project inputs go in the model YAML. The hardware configs are shared: do not edit them.
 

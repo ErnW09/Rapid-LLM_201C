@@ -1,8 +1,5 @@
 # RAPID-LLM (course branch)
 
-> **ECE201C Project 1 (attention/FFN disaggregation):** see [PROJECT1_README.md](PROJECT1_README.md)
-> for setup, the one-shot script (`python run_all.py`) and how to reproduce the presentation results.
-
 RAPID-LLM estimates how long a large language model takes to run on given hardware, and how much
 GPU memory it needs. It does not run the model. It turns the model shape (layers, hidden size,
 heads, experts) into matrix multiplications and other operations, prices each one from the GPU's

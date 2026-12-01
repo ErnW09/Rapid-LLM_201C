@@ -1,4 +1,4 @@
-"""Project 1 (AFD), C9: where the gain ends as transfer time or prompt length grows (afd_compose.py)."""
+"""Project 1 (AFD), the gain-end study: where the gain ends as transfer time or prompt length grows (afd_compose.py)."""
 
 import math
 
@@ -41,11 +41,11 @@ def test_at_tc_sets_the_transfer_by_latency_alone():
 def test_c9_units_match_c7_units_on_the_default_link():
     for ov in (False, True):
         a = ac._decode_units(REAL, 6, ov)
-        b = ac._c9_units(REAL, 6, ov, allow_afd=True)
+        b = ac._gain_end_units(REAL, 6, ov, allow_afd=True)
         assert [(n, s, u) for n, s, u, _ in a] == [(n, s, u) for n, s, u, _ in b]
         for (_, _, _, p), (_, _, _, q) in zip(a, b):
             assert q.avg_s == pytest.approx(p.avg_s, rel=1e-12)
-    assert not any(n.startswith("afd") for n, *_ in ac._c9_units(REAL, 6, True, allow_afd=False))
+    assert not any(n.startswith("afd") for n, *_ in ac._gain_end_units(REAL, 6, True, allow_afd=False))
 
 
 def test_tc_end_is_where_the_decode_gain_reaches_one():
@@ -79,7 +79,7 @@ def test_prompt_end_interpolates_after_the_peak():
 @pytest.mark.parametrize("prompt", [1024, 32768])
 @pytest.mark.parametrize("overlap", [False, True])
 def test_three_pools_over_pd_decode_capacity_is_the_pair_gain(prompt, overlap):
-    """The 8-GPU slide figure's ratio (3A+3F over 6 decode GPUs) is the C9 decode-pool gain."""
+    """The 8-GPU slide figure's ratio (3A+3F over 6 decode GPUs) is the gain-end study's decode-pool gain."""
     s = REAL.with_(prompt=prompt, output=128, link_bw_GBps=25.0, link_latency_us=20.0)
     pools = ac._named_pool(s, prompt, 128, "2P+3A+3F", overlap, 8, 1.0)
     pd_ = ac._named_pool(s, prompt, 128, "2P+6D", False, 8, 1.0)
@@ -89,7 +89,7 @@ def test_three_pools_over_pd_decode_capacity_is_the_pair_gain(prompt, overlap):
 def test_tpot_sweep_uses_one_batch_for_every_architecture(tmp_path):
     import pandas as pd
 
-    f = pd.read_csv(ac.study_c9_tpot(tmp_path))
+    f = pd.read_csv(ac.study_gain_end_tpot(tmp_path))
     assert set(f.architecture) == {"Unified", "P/D", "Three pools"}
     for _, g in f.groupby(["realism", "prompt", "output", "bw_GBps", "latency_us"]):
         assert g.batch_per_worker.nunique() == 1 and (g.batch_total == g.batch_per_worker).all()
@@ -103,8 +103,8 @@ def test_tpot_sweep_uses_one_batch_for_every_architecture(tmp_path):
 
 
 def test_prefill_candidates_cover_the_prompt_sweep():
-    assert set(ac.C9_PREFILL_CANDIDATES) == set(ac.C9_SYS_PROMPTS)
-    for cands in ac.C9_PREFILL_CANDIDATES.values():
+    assert set(ac.GAIN_END_PREFILL_CANDIDATES) == set(ac.SYSTEM_PROMPTS)
+    for cands in ac.GAIN_END_PREFILL_CANDIDATES.values():
         assert list(cands) == sorted(cands) and cands[0] >= 1
 
 

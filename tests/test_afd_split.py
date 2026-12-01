@@ -1,8 +1,8 @@
-"""Project 1 (AFD): decode timing split (afd_side), the P4 breakdown line and per-side memory.
+"""Project 1 (AFD): decode timing split (afd_side), the breakdown line and per-side memory.
 
-Timing: inference_timing.py, _build_decode_transformer_results. See docs/current_state.md.
-Breakdown (P4): TimeCalculationLLMInference.afd_breakdown and afd_breakdown_line.
-Memory: memory_estimation.py, build_memory_data(afd_side=...). See docs/proposed_memory.md.
+Timing: inference_timing.py, _build_decode_transformer_results.
+Breakdown: TimeCalculationLLMInference.afd_breakdown and afd_breakdown_line.
+Memory: memory_estimation.py, build_memory_data(afd_side=...).
 
 The end-to-end peak check runs the whole simulator (about 16 s per side) and is opt-in:
 RAPID_AFD_SLOW=1 .venv/bin/python -m pytest tests/test_afd_split.py
@@ -313,7 +313,7 @@ def test_side_activations_are_split_by_kind():
 
 
 def test_dense_layers_are_split_too():
-    # C8 added the dense-layer split; its checks are in tests/test_afd_dense_split.py.
+    # the dense-model study added the dense-layer split; its checks are in tests/test_afd_dense_split.py.
     d = _decode_memory("attention", model_yaml=DENSE_YAML)
     assert d["weight_mem_per_layer_dense"] > 0
 

@@ -1,4 +1,4 @@
-"""Project 1 (AFD), C8: per-side memory for dense layers (Llama-3.1-8B).
+"""Project 1 (AFD), the dense-model study: per-side memory for dense layers (Llama-3.1-8B).
 
 The attention GPU keeps Q, K, V, O, the embedding, the output head and the KV cache; the FFN GPU keeps
 the MLP. Hand values: hidden 4096, 32 layers, 32 heads, 8 KV heads, MLP width 14,336, vocab 128,256,
@@ -63,5 +63,5 @@ def test_mixed_and_moe_models_unchanged_by_the_dense_split():
 def test_dense_largest_batch_per_side():
     one, _ = sw.b_max(sw.Setup(model="llama3_8b", side="both"))
     att, _ = sw.b_max(sw.Setup(model="llama3_8b", side="attention"))
-    # Hand estimate in proposed_studies.md C8: about 231 vs 268 (only ~16% more).
+    # Hand estimate: about 231 vs 268 (only ~16% more).
     assert 200 < one < att < 300

@@ -1,15 +1,15 @@
 """Project 1 (AFD): rebuild every result with one command.
 
-    python run_all.py                 # everything: R, V1, V2, C1-C10, then the figures (about 15 min)
-    python run_all.py --list          # the steps, in order
-    python run_all.py --only c7 c9    # just these steps
-    python run_all.py --skip r plots  # everything except these
-    python run_all.py --keep-going    # run the remaining steps after a failure
+    python run_all.py                          # every study, then the figures (about 15 min)
+    python run_all.py --list                   # the steps, in order
+    python run_all.py --only eight_gpu pair    # just these steps
+    python run_all.py --skip required plots    # everything except these
+    python run_all.py --keep-going             # run the remaining steps after a failure
 
-Each step writes its CSVs under results/ (see docs/summary.md for what each one answers). Every
-study runs both the stock simulator and the realism switches (stock vs realism is the ablation);
-V2 also runs each switch on its own. The figures need matplotlib (``uv sync --group plots``); without
-it the plots step is skipped, not failed.
+Each step writes its CSVs under results/<step>/ and the plots step draws the figures into
+results/figures/. Every study runs both the base simulator and the revised MoE pricing; the
+validation also runs each MoE switch on its own. The figures need matplotlib; without it the plots
+step is skipped, not failed.
 """
 
 from __future__ import annotations
@@ -41,9 +41,9 @@ class Step:
 def _r(args):
     import afd_sweep as sw
 
-    for name, path in sw.study_r(workers=args.workers).items():
+    for name, path in sw.study_required(workers=args.workers).items():
         print(f"  {name}: {path.relative_to(ROOT)}")
-    print(sw.r_tables())
+    print(sw.required_tables())
 
 
 def _sweep(name):
@@ -64,24 +64,24 @@ def _compose(name):
 
 def _plots(args):
     if importlib.util.find_spec("matplotlib") is None:
-        raise Skipped("matplotlib is not installed (uv sync --group plots)")
+        raise Skipped("matplotlib is not installed (pip install matplotlib)")
     subprocess.run([sys.executable, str(ROOT / "results" / "plot.py")], cwd=ROOT, check=True)
 
 
 STEPS: Tuple[Step, ...] = (
-    Step("r", "required evaluation: B = 32, prompt 2048, output 128/256, 5 modes (R1-R3)", _r),
-    Step("v1", "instructor's numbers: transfer per step, weights per side", _sweep("v1")),
-    Step("v2", "single-GPU decode against published A100 measurements, switch by switch", _sweep("v2")),
-    Step("c1", "2-GPU designs: tok/s per GPU against ms per token", _compose("c1")),
-    Step("c2", "context length 1K-32K at each design's largest batch", _compose("c2")),
-    Step("c3", "link latency x bandwidth for the AFD pair", _compose("c3")),
+    Step("required", "required evaluation: B = 32, prompt 2048, output 128/256, 100 GB/s, 5 µs, 5 modes", _r),
+    Step("slide_numbers", "instructor's numbers: transfer per step, weights per side", _sweep("slide_numbers")),
+    Step("validation", "single-GPU decode against published A100 measurements, switch by switch", _sweep("validation")),
+    Step("two_gpu", "2-GPU designs: tok/s per GPU against ms per token", _compose("two_gpu")),
+    Step("context", "context length 1K-32K at each design's largest batch", _compose("context")),
+    Step("link", "link latency x bandwidth for the AFD pair", _compose("link")),
     Step("mn", "m attention : n FFN GPUs, against DP attention + EP", _compose("mn")),
-    Step("c5", "micro-batching against the perfect-overlap bound", _compose("c5")),
-    Step("c6", "mixed and what-if hardware per side", _compose("c6")),
-    Step("c7", "8 GPUs: unified, P/D, three pools, best split (slide grid)", _compose("c7")),
-    Step("c8", "dense Llama-3.1-8B: memory per side and the C1 frontier", _compose("c8")),
-    Step("c9", "where the gain ends as transfer time or prompt length grows", _compose("c9")),
-    Step("c10", "the 1A + 1F pair: TTFT and TPOT against batch, prompt, output and link", _compose("c10")),
+    Step("microbatch", "micro-batching against the perfect-overlap bound", _compose("microbatch")),
+    Step("hardware", "mixed and what-if hardware per side", _compose("hardware")),
+    Step("eight_gpu", "8 GPUs: unified, P/D, three pools, best split (slide grid)", _compose("eight_gpu")),
+    Step("dense", "dense Llama-3.1-8B: memory per side and the 2-GPU frontier", _compose("dense")),
+    Step("gain_end", "where the gain ends as transfer time or prompt length grows", _compose("gain_end")),
+    Step("pair", "the 1A + 1F pair: TTFT and TPOT against batch, prompt, output and link", _compose("pair")),
     Step("plots", "figures from the CSVs into results/figures/", _plots),
 )
 
@@ -133,12 +133,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--skip", nargs="+", metavar="STEP", help="run everything except these steps")
     parser.add_argument("--list", action="store_true", help="list the steps and exit")
     parser.add_argument("--keep-going", action="store_true", help="continue after a failed step")
-    parser.add_argument("--workers", type=int, default=6, help="parallel full simulator runs (R)")
+    parser.add_argument("--workers", type=int, default=6, help="parallel full simulator runs (required evaluation)")
     args = parser.parse_args(argv)
 
     if args.list:
         for s in STEPS:
-            print(f"{s.name:6s} {s.what}")
+            print(f"{s.name:14s} {s.what}")
         return 0
 
     steps = select(STEPS, args.only, args.skip)
@@ -152,7 +152,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     print("\nSummary")
     for s in steps:
         status, secs, msg = results.get(s.name, ("not run", 0.0, "stopped after an earlier failure"))
-        print(f"  {s.name:6s} {status:8s} {secs:7.1f} s  {msg}")
+        print(f"  {s.name:14s} {status:8s} {secs:7.1f} s  {msg}")
     print(f"  total {time.time() - t0:.0f} s")
     return 1 if any(r[0] == "FAILED" for r in results.values()) or len(results) < len(steps) else 0
 

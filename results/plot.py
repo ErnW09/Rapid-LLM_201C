@@ -3,7 +3,7 @@
     uv sync --group plots
     uv run --group plots python results/plot.py
 
-Figures go to results/figures/ (gitignored, decision 7). Colors: a fixed categorical order, one hue
+Figures go to results/figures/ (gitignored). Colors: a fixed categorical order, one hue
 per design wherever it appears (validated palette: blue, orange, aqua, yellow, magenta, green).
 """
 
@@ -13,6 +13,7 @@ from pathlib import Path
 import matplotlib
 
 matplotlib.use("Agg")
+import matplotlib.patches  # noqa: E402
 import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
@@ -75,19 +76,19 @@ def _frontier_panel(ax, f, title, designs):
     ax.set_ylabel("tok/s per GPU")
 
 
-C1_DESIGNS = [("single", "simulator", "-"), ("afd_1:1", "fanout_overlap", "-"), ("afd_1:1", "fanout_nooverlap", "--"),
+TWO_GPU_DESIGNS = [("single", "simulator", "-"), ("afd_1:1", "fanout_overlap", "-"), ("afd_1:1", "fanout_nooverlap", "--"),
               ("tp2", "corrected", "-"), ("pp2", "simulator", "-"), ("dp_ep2", "composed", "-")]
 
 
-def fig_c8():
-    f = pd.read_csv(HERE / "c8" / "dense.csv")
+def fig_dense():
+    f = pd.read_csv(HERE / "dense" / "dense.csv")
     f = f[f.kind == "frontier"]
     fig, ax = plt.subplots(figsize=(5.5, 4))
     _frontier_panel(ax, f, "Dense Llama-3.1-8B, 2 GPUs",
                     [("single", "simulator", "-"), ("afd_1:1", "fanout_overlap", "-"), ("afd_1:1", "fanout_nooverlap", "--"),
                      ("tp2", "simulator", "-"), ("pp2", "simulator", "-")])
     ax.legend(fontsize=7)
-    _save(fig, "c8_dense_frontier.png")
+    _save(fig, "dense_frontier.png")
 
 
 def _heat(ax, piv, title, fmt="{:.0f}", flags=None, cmap="Blues"):
@@ -127,22 +128,22 @@ def fig_mn():
     _save(fig, "mn_heatmap.png")
 
 
-def fig_c3():
-    f = pd.read_csv(HERE / "c3" / "link.csv")
+def fig_link():
+    f = pd.read_csv(HERE / "link" / "link.csv")
     d = f[(f.realism == 1) & (f.variant == "fanout_nooverlap") & (f.batch_total > 32)]
     piv = d.pivot(index="latency_us", columns="bw_GBps", values="gain_vs_single_per_gpu")
     fig, ax = plt.subplots(figsize=(5.5, 3.8))
     _heat(ax, piv, "AFD 1:1 (no overlap) tok/s per GPU / 1 GPU, B_max", fmt="{:.2f}")
     ax.set_xlabel("link bandwidth (GB/s)")
     ax.set_ylabel("link latency (µs)")
-    _save(fig, "c3_link.png")
+    _save(fig, "link.png")
 
 
-def fig_c2():
-    f = pd.read_csv(HERE / "c2" / "context.csv")
+def fig_context():
+    f = pd.read_csv(HERE / "context" / "context.csv")
     f = f[f.realism == 1]
     fig, ax = plt.subplots(figsize=(5.5, 4))
-    for design, variant, style in C1_DESIGNS:
+    for design, variant, style in TWO_GPU_DESIGNS:
         d = f[(f.design == design) & (f.variant == variant)].sort_values("prompt")
         if d.empty:
             continue
@@ -157,11 +158,11 @@ def fig_c2():
     ax.set_ylabel("tok/s per GPU at largest batch (log)")
     ax.set_title("Context length (realism on)", loc="left", color=INK)
     ax.legend(fontsize=7)
-    _save(fig, "c2_context.png")
+    _save(fig, "context.png")
 
 
-def fig_c5():
-    f = pd.read_csv(HERE / "c5" / "microbatch.csv")
+def fig_microbatch():
+    f = pd.read_csv(HERE / "microbatch" / "microbatch.csv")
     fig, axes = plt.subplots(1, 2, figsize=(10, 3.8), sharey=False)
     for ax, m in zip(axes, (1, 4)):
         d = f[(f.realism == 1) & (f.m == m)]
@@ -175,7 +176,7 @@ def fig_c5():
         ax.set_ylabel("ms per decode step")
         ax.set_title(f"AFD {m}:1, realism on", loc="left", color=INK)
         ax.legend(fontsize=7)
-    _save(fig, "c5_microbatch.png")
+    _save(fig, "microbatch.png")
 
 
 # AFD 4:1 drawn next to 1:1 on one axis: the palette green (#008a17) and orange fail the red-green CVD check
@@ -183,9 +184,9 @@ def fig_c5():
 AFD_4_DARK = "#006c12"
 
 
-def fig_c5_throughput():
-    """C5: AFD 1:1 vs 4:1 tok/s per decode GPU, one panel per schedule (4 micro-batches omitted: always worse)."""
-    f = pd.read_csv(HERE / "c5" / "microbatch.csv")
+def fig_microbatch_throughput():
+    """AFD 1:1 vs 4:1 tok/s per decode GPU, one panel per schedule (4 micro-batches omitted: always worse)."""
+    f = pd.read_csv(HERE / "microbatch" / "microbatch.csv")
     f = f[f.realism == 1]
     designs = ((1, "AFD 1:1 (2 GPUs)", COLOR["afd_1:1"], "o"), (4, "AFD 4:1 (5 GPUs)", AFD_4_DARK, "s"))
     schedules = (("fanout_nooverlap", "No overlap"), ("microbatch_2", "2 micro-batches"),
@@ -211,11 +212,11 @@ def fig_c5_throughput():
     axes[0].legend(fontsize=8, loc="center left")
     fig.suptitle("AFD 1:1 vs 4:1 throughput (realism on). Equal step times would give 1.6×: "
                  "4 of 5 GPUs run attention vs 1 of 2.", x=0.01, ha="left", fontsize=9, color=INK2)
-    _save(fig, "c5_throughput.png")
+    _save(fig, "microbatch_throughput.png")
 
 
-def fig_c7():
-    f = pd.read_csv(HERE / "c7" / "pools.csv")
+def fig_eight_gpu():
+    f = pd.read_csv(HERE / "eight_gpu" / "pools.csv")
     f = f[(f.realism == 1) & (f.bw_GBps == 400) & (f.latency_us == 1)]
     setups = ["8 single (unified)", "4 x TP2 (unified)", "2P+6D", "2P+3A+3F", "best split (search)"]
     fig, axes = plt.subplots(1, 4, figsize=(12, 3.6), sharey=False)
@@ -239,11 +240,11 @@ def fig_c7():
         for i, v in enumerate(vals):
             ax.text(i, v, f"{v:,.0f}", ha="center", va="bottom", fontsize=6, color=INK)
     fig.suptitle("8 A100s, realism on, link 400 GB/s / 1 µs", x=0.01, ha="left", color=INK)
-    _save(fig, "c7_pools.png")
+    _save(fig, "eight_gpu_pools.png")
 
 
-def fig_v2():
-    f = pd.read_csv(HERE / "v2" / "v2.csv")
+def fig_validation():
+    f = pd.read_csv(HERE / "validation" / "validation.csv")
     m = f[f.kind == "measured"]
     fig, ax = plt.subplots(figsize=(6, 3.6))
     labels, x = [], 0
@@ -266,11 +267,11 @@ def fig_v2():
     _save(fig, "validation.png")
 
 
-def fig_c9():
+def fig_gain_end():
     """where the decode-pool gain (AFD pair over one GPU, per GPU) ends, against the per-layer
     transfer time and against the prompt length. Realism on, O = 128."""
-    link = pd.read_csv(HERE / "c9" / "link.csv")
-    prompt = pd.read_csv(HERE / "c9" / "prompt.csv")
+    link = pd.read_csv(HERE / "gain_end" / "link.csv")
+    prompt = pd.read_csv(HERE / "gain_end" / "prompt.csv")
     fig, axes = plt.subplots(1, 2, figsize=(11, 3.9))
 
     ax = axes[0]
@@ -305,7 +306,7 @@ def fig_c9():
     ax.set_ylabel("AFD pair / one GPU, tok/s per GPU")
     ax.set_title("Gain against prompt length (25 GB/s, 20 µs, O = 128)", loc="left", color=INK)
     ax.legend(fontsize=7)
-    _save(fig, "c9_gain_end.png")
+    _save(fig, "gain_end.png")
 
 
 # ---------------------------------------------------------------------------- slides: the three splits
@@ -337,7 +338,7 @@ def _per_gpu_batch(d):
 
 def fig_slide_scorecard():
     """Who wins what: the four metrics the slide asks for, at a short and a long prompt."""
-    f = pd.read_csv(HERE / "c9" / "system_prompt.csv")
+    f = pd.read_csv(HERE / "gain_end" / "system_prompt.csv")
     f = f[(f.realism == 1) & (f.output == 128) & (f.bw_GBps == 25) & (f.latency_us == 20)]
     metrics = [("tok_s_per_gpu", "Throughput\n(tok/s per GPU, ↑)", "{:,.0f}"),
                ("ttft_s", "TTFT\n(s, ↓)", "{:.2f}"),
@@ -380,7 +381,7 @@ def fig_slide_scorecard():
 
 def fig_slide_prompt():
     """Where each split's advantage ends as the prompt grows (8 GPUs, O = 128)."""
-    f = pd.read_csv(HERE / "c9" / "system_prompt.csv")
+    f = pd.read_csv(HERE / "gain_end" / "system_prompt.csv")
     f = f[(f.realism == 1) & (f.output == 128) & (f.bw_GBps == 25) & (f.latency_us == 20)]
     panels = [("tok_s_per_gpu", "Throughput (tok/s per GPU, log)", True),
               ("ttft_s", "TTFT (s, log)", True),
@@ -420,11 +421,11 @@ def fig_slide_prompt():
 
 def fig_slide_link():
     """Where each split's advantage ends as the link slows (8 GPUs, S = 1K, O = 128, 20 µs)."""
-    f = pd.read_csv(HERE / "c9" / "system.csv")
+    f = pd.read_csv(HERE / "gain_end" / "system.csv")
     f = f[(f.realism == 1) & (f.prompt == 1024) & (f.output == 128) & (f.latency_us == 20)]
-    se = pd.read_csv(HERE / "c9" / "system_ends.csv")
+    se = pd.read_csv(HERE / "gain_end" / "system_ends.csv")
     se = se[(se.realism == 1) & (se.prompt == 1024) & (se.output == 128) & (se.gain == "TTFT") & (se.setup == "2P+6D")]
-    le = pd.read_csv(HERE / "c9" / "link_ends.csv")
+    le = pd.read_csv(HERE / "gain_end" / "link_ends.csv")
     le = le[(le.realism == 1) & (le.prompt == 1024) & (le.output == 128)]
     fmt = matplotlib.ticker.FuncFormatter(lambda v, _: f"{v:g}")
 
@@ -454,7 +455,7 @@ def fig_slide_link():
         ax.set_title("TTFT: disaggregation beats unified\nuntil the KV handoff is too slow", loc="left", color=INK)
         ax.legend(loc="lower left", fontsize=9)
 
-        # Decode capacity of the 3A+3F pool over P/D's 6 decode GPUs (the C9 decode-pool gain).
+        # Decode capacity of the 3A+3F pool over P/D's 6 decode GPUs (the gain-end study's decode-pool gain).
         ax = axes[1]
         pd_ = _split_rows(f, "2P+6D", None).sort_values("bw_GBps")
         for ov, style in ((1, "-"), (0, "--")):
@@ -486,7 +487,7 @@ def fig_slide_link():
 def fig_slide_capacity():
     """Why the splits tie on throughput, and where AFD's benefit is and ends: requests per second each
     pool can sustain. Delivered throughput is the lower of the prefill pool and the decode pool."""
-    f = pd.read_csv(HERE / "c9" / "system_prompt.csv")
+    f = pd.read_csv(HERE / "gain_end" / "system_prompt.csv")
     f = f[(f.realism == 1) & (f.output == 128) & (f.bw_GBps == 25) & (f.latency_us == 20)]
     pd_ = _split_rows(f, "2P+6D", None).sort_values("prompt")
     with plt.rc_context(SLIDE_RC):
@@ -512,12 +513,12 @@ def fig_slide_capacity():
         ax.set_title("Each pool's capacity (8 A100s, O = 128)", loc="left", color=INK)
         ax.legend(loc="lower left", fontsize=9)
 
-        # The ratio of decode capacities is the C9 decode-pool gain (one AFD pair over one GPU, per GPU),
-        # which C9 also has past 32K, where no prefill fits on one GPU.
+        # The ratio of decode capacities is the gain-end study's decode-pool gain (one AFD pair over one GPU, per GPU),
+        # which the gain-end study also has past 32K, where no prefill fits on one GPU.
         ax = axes[1]
-        g = pd.read_csv(HERE / "c9" / "prompt.csv")
+        g = pd.read_csv(HERE / "gain_end" / "prompt.csv")
         g = g[(g.realism == 1) & (g.output == 128) & (g.bw_GBps == 25) & (g.latency_us == 20)].dropna(subset=["gain_dec"])
-        ends = pd.read_csv(HERE / "c9" / "prompt_ends.csv")
+        ends = pd.read_csv(HERE / "gain_end" / "prompt_ends.csv")
         ends = ends[(ends.realism == 1) & (ends.output == 128) & (ends.bw_GBps == 25) & (ends.latency_us == 20)]
         for ov, style in ((1, "-"), (0, "--")):
             d = g[g.overlap == ov].sort_values("prompt")
@@ -579,10 +580,10 @@ def _table(ax, title, header, rows, col_widths, shade_rows=(), left_cols=(0,)):
 
 def fig_slide_required_table():
     """The required evaluation (PROJECTS.md) as one table figure: B = 32, prompt 2048, output 128 and
-    256, 100 GB/s, 5 us, stock simulator. From results/r/ (R1-R3)."""
-    runs = pd.read_csv(HERE / "r" / "r1_runs.csv")
-    layers = pd.read_csv(HERE / "r" / "r2_layers.csv")
-    mem = pd.read_csv(HERE / "r" / "r3_memory.csv")
+    256, 100 GB/s, 5 us, stock simulator. From results/required/."""
+    runs = pd.read_csv(HERE / "required" / "runs.csv")
+    layers = pd.read_csv(HERE / "required" / "layers.csv")
+    mem = pd.read_csv(HERE / "required" / "memory.csv")
     bmax = {(r.afd_side, r.output): int(r.b_max) for r in mem.itertuples()}
     peak = {(r.afd_side, r.output): r.decode_peak_b32_gib for r in mem.itertuples()}
 
@@ -643,7 +644,7 @@ def fig_slide_required_table():
 #
 # Does disaggregation increase memory capacity? Does it improve latency? Does that become more
 # throughput on the same 8 GPUs? Unified 8 x (P+A+F), P/D 2P + 6(A+F), three pools 2P + 3A + 3F.
-# Realism on, output 128 unless stated. Data: results/c7/pools.csv, results/c9/tpot.csv, results/v1.
+# Realism on, output 128 unless stated. Data: results/eight_gpu/pools.csv, results/gain_end/tpot.csv, results/slide_numbers/.
 
 ARCH = {  # name -> (color, hatch)
     "Unified": ("#257de0", ""),
@@ -664,7 +665,7 @@ def _save_slide(fig, name):
 
 
 def _pools(output=128, link=SLOW):
-    f = pd.read_csv(HERE / "c7" / "pools.csv")
+    f = pd.read_csv(HERE / "eight_gpu" / "pools.csv")
     return f[(f.realism == 1) & (f.output == output) & (f.bw_GBps == link[0]) & (f.latency_us == link[1])]
 
 
@@ -679,7 +680,7 @@ def _arch_row(f, arch, prompt):
 def fig_story_1_batch():
     """Graph 1: largest decode batch per worker (one GPU, or one A/F pair), and in the whole system."""
     f = _pools()
-    v1 = pd.read_csv(HERE / "v1" / "v1.csv").set_index("check").value
+    nums = pd.read_csv(HERE / "slide_numbers" / "slide_numbers.csv").set_index("check").value
     archs = [("Unified", "8 workers × 1 GPU"), ("P/D", "6 decode workers × 1 GPU"), ("Three pools", "3 A/F pairs")]
     with plt.rc_context(SLIDE_RC):
         fig, axes = plt.subplots(1, 2, figsize=(12, 4.6))
@@ -700,8 +701,8 @@ def fig_story_1_batch():
             ax.set_title(f"Prompt S = {prompt // 1024}K, output 128", loc="left", color=INK)
             ax.grid(axis="x", visible=False)
         fig.text(0.01, -0.13,
-                 f"Weights per GPU: unified / P/D decode GPU {v1['single GPU weights (GB)']:.0f} GB, "
-                 f"attention GPU {v1['attention GPU weights (GB)']:.1f} GB, FFN GPU {v1['FFN GPU weights (GB)']:.0f} GB "
+                 f"Weights per GPU: unified / P/D decode GPU {nums['single GPU weights (GB)']:.0f} GB, "
+                 f"attention GPU {nums['attention GPU weights (GB)']:.1f} GB, FFN GPU {nums['FFN GPU weights (GB)']:.0f} GB "
                  "(80 GB A100). Moving the experts off the attention GPU leaves ~75 GB for KV cache instead of ~20 GB.",
                  fontsize=9, color=INK2)
         fig.suptitle("1. Memory: an A/F pair holds 3.3–3.6× the sequences of one GPU", x=0.01, ha="left",
@@ -712,7 +713,7 @@ def fig_story_1_batch():
 
 def fig_story_2_tpot():
     """Graph 2: decode time per token on the slide's four links, at one batch every worker can hold."""
-    f = pd.read_csv(HERE / "c9" / "tpot.csv")
+    f = pd.read_csv(HERE / "gain_end" / "tpot.csv")
     f = f[(f.realism == 1) & (f.output == 128)]
     links = [(25, 20), (25, 1), (400, 20), (400, 1)]
     labels = [f"{bw} GB/s\n{lat} µs" for bw, lat in links]
@@ -851,7 +852,7 @@ def fig_story_4_throughput():
         _save_slide(fig, "story_4_throughput.png")
 
 
-# ---------------------------------------------------------------------------- C10: the 1A + 1F pair
+# ---------------------------------------------------------------------------- the 1A + 1F pair
 
 PAIR_SERIES = [  # (label, design, overlap, color, style, marker). All solid: line style is the link latency.
     ("1 GPU", "1 GPU", None, "#257de0", "-", "s"),
@@ -998,7 +999,7 @@ def _pair_latency_panel(ax, g, metric, pb, where):
 def _pair_figure(metric, ylabel, name, title):
     """One row of four panels for ``metric``: against batch, prompt, link bandwidth and link latency
     (other inputs at the required point: prompt 2048, output 128, batch 32, 100 GB/s / 5 µs). Realism on."""
-    f = pd.read_csv(HERE / "c10" / "pair.csv")
+    f = pd.read_csv(HERE / "pair" / "pair.csv")
     f = f[f.realism == 1]
     pb = PAIR_BASE
     with plt.rc_context(SLIDE_RC):
@@ -1063,7 +1064,7 @@ def fig_pair_throughput():
     """tok/s per GPU: against batch (prompt 2K), and at each design's largest batch against prompt,
     link bandwidth and link latency. Two-GPU designs count 2 GPUs. Realism on, output 128,
     100 GB/s / 5 µs unless swept."""
-    f = pd.read_csv(HERE / "c10" / "pair.csv")
+    f = pd.read_csv(HERE / "pair" / "pair.csv")
     f = f[(f.realism == 1) & (f.output == PAIR_BASE["output"])]
     pb = PAIR_BASE
     at_limit = _pair_at_limit
@@ -1127,11 +1128,124 @@ def fig_pair_ttft():
     _pair_figure("ttft_s", "TTFT (s)", "pair_ttft.png", "TTFT")
 
 
+# ---------------------------------------------------------------------------- slide figures: memory, overlap timeline
+
+MEM_COLORS = {"weights": "#d8c8ec", "fixed": "#bcd7f2", "kv": "#c6ead0", "free": "#e8ebef"}
+
+
+def fig_memory():
+    """What each GPU holds (80 GB card) and the largest decode batch, single GPU vs the AFD pair.
+    Weights from the slide-number check; largest batch and capacity from the required evaluation's
+    memory table (prompt 2048, output 128)."""
+    nums = pd.read_csv(HERE / "slide_numbers" / "slide_numbers.csv").set_index("check").value
+    mem = pd.read_csv(HERE / "required" / "memory.csv")
+    mem = mem[mem.output == 128].set_index("afd_side")
+    cap = float(mem.capacity_gib.iloc[0])
+    gib = lambda gb: gb * 1e9 / 2 ** 30  # the check reports GB; memory is in GiB like the capacity
+    rows = [("Single GPU", [(gib(nums["single GPU weights (GB)"]), "weights", "weights")], "kv"),
+            ("AFD attention GPU", [(gib(nums["attention GPU weights (GB)"]), "fixed", "fixed weights")], "kv"),
+            ("AFD FFN GPU", [(gib(nums["FFN GPU weights (GB)"]), "weights", "weights")], "free")]
+    with plt.rc_context(SLIDE_RC):
+        fig, (ax, axb) = plt.subplots(1, 2, figsize=(13, 4.2), gridspec_kw={"width_ratios": [2.2, 1]})
+        for i, (name, parts, rest) in enumerate(rows):
+            y, left = 1.4 * (len(rows) - 1 - i), 0.0
+            for size, kind, label in parts + [(cap - sum(p[0] for p in parts), rest, None)]:
+                ax.barh(y, size, left=left, color=MEM_COLORS[kind], edgecolor="white", height=0.6)
+                text = f"{size:.1f} GiB" if size > 6 else f"{size:.2f} GiB"
+                text += f" {label}" if label else ""
+                if size > 6:
+                    ax.text(left + size / 2, y, text, ha="center", va="center", fontsize=11, color=INK)
+                else:
+                    ax.text(left + size + 0.8, y - 0.42, text, ha="left", va="center", fontsize=9, color=INK2)
+                left += size
+            ax.text(0, y + 0.4, name, ha="left", va="bottom", fontsize=12, color=INK, fontweight="bold")
+        ax.set_xlim(0, cap)
+        ax.set_ylim(-0.7, 1.4 * (len(rows) - 1) + 0.9)
+        ax.set_yticks([])
+        ax.set_xlabel(f"GiB ({cap:.0f} GiB per GPU)")
+        handles = [matplotlib.patches.Patch(color=MEM_COLORS[k], label=l) for k, l in
+                   (("weights", "weights"), ("fixed", "attention weights + embedding + head"),
+                    ("kv", "KV cache"), ("free", "unused (no KV on the FFN GPU)"))]
+        ax.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.5, -0.16), ncol=4, fontsize=9, frameon=False)
+        ax.set_title("GPU memory, Qwen3-30B-A3B", loc="left", color=INK)
+        one, att = int(mem.loc["both", "b_max"]), int(mem.loc["attention", "b_max"])
+        axb.bar([0, 1], [one, att], color=[COLOR["single"], COLOR["afd_1:1"]], width=0.6)
+        for x, v in ((0, one), (1, att)):
+            axb.text(x, v, f"{v}", ha="center", va="bottom", fontsize=16, fontweight="bold", color=INK)
+        axb.set_xticks([0, 1], ["Single GPU", "AFD (1A+1F)"])
+        axb.set_ylim(0, att * 1.2)
+        axb.set_ylabel("sequences")
+        axb.set_title("Largest decode batch (2K prompt + 128 output)", loc="left", color=INK)
+        _save_slide(fig, "memory.png")
+
+
+def _timeline_schedule(tA, tF, tc, layers, micro):
+    """Start times of each (layer, micro-batch) on the attention GPU and the FFN GPU. Each GPU runs one
+    job at a time in order; a layer's FFN waits for its attention plus one transfer, and the next
+    layer's attention waits for that FFN plus one transfer."""
+    att, ffn, a_free, f_free, back = [], [], 0.0, 0.0, {}
+    for layer in range(layers):
+        for m in range(micro):
+            a0 = max(a_free, back.get(m, 0.0))
+            att.append((a0, m)); a_free = a0 + tA
+            f0 = max(f_free, a_free + tc)
+            ffn.append((f0, m)); f_free = f0 + tF
+            back[m] = f_free + tc
+    return att, ffn, max(f_free, a_free)
+
+
+def fig_overlap_timeline():
+    """Slide figure: no overlap vs the ideal overlap vs 2 micro-batches, for 3 layers of the AFD pair at
+    its largest batch, drawn to scale from the micro-batch study's per-layer terms (revised MoE pricing,
+    prompt 2048, output 256, 100 GB/s, 5 µs)."""
+    f = pd.read_csv(HERE / "microbatch" / "microbatch.csv")
+    f = f[(f.realism == 1) & (f.m == 1)]
+    whole = f[(f.micro == 1) & (f.variant == "fanout_nooverlap")].sort_values("batch_total").iloc[-1]
+    half = f[f.micro == 2].sort_values("batch_total").iloc[-1]
+    layers, gray, mb = 3, "#9aa0a6", ("#3b78d8", "#e8a838")
+    no_a, no_f, no_end = _timeline_schedule(whole.tA_us, whole.tF_us, whole.tc_us, layers, 1)
+    step = max(whole.tA_us, whole.tF_us, whole.tc_us)
+    ideal = ([(i * step, 0) for i in range(layers)], [(i * step, 0) for i in range(layers)])
+    mb_a, mb_f, mb_end = _timeline_schedule(half.tA_us, half.tF_us, half.tc_us, layers, 2)
+    rows = [("No overlap: the GPUs take turns", no_a, no_f, whole, False),
+            ("Ideal overlap, no micro-batches: only the bigger job counts", *ideal, whole, False),
+            ("2 micro-batches: both GPUs work at once, finishes sooner", mb_a, mb_f, half, True)]
+    with plt.rc_context(SLIDE_RC):
+        fig, ax = plt.subplots(figsize=(9, 6.2))
+        y = 0.0
+        for title, att, ffn, t, split in rows:
+            ax.text(0, y + 0.25, title, fontsize=10.5, color=INK, va="bottom")
+            for lane, jobs, dur, name in ((y - 0.45, att, t.tA_us, "Attention GPU"), (y - 1.15, ffn, t.tF_us, "FFN GPU")):
+                for start, m in jobs:
+                    ax.barh(lane, dur, left=start, height=0.5, color=mb[m] if split else gray, edgecolor="white")
+                ax.text(-40, lane, name, ha="right", va="center", fontsize=10, color=INK2)
+            y -= 2.2
+        ax.axvline(no_end, color=INK2, linestyle=":", linewidth=1.2)
+        ax.text(no_end, 0.35, " no overlap done", fontsize=9, color=INK2, va="bottom")
+        ax.set_xlim(-20, no_end * 1.12)
+        ax.set_ylim(y + 0.6, 1.0)
+        ax.set_yticks([])
+        ax.set_xlabel(f"time (µs), {layers} layers")
+        for side in ("left", "top", "right"):
+            ax.spines[side].set_visible(False)
+        handles = [matplotlib.patches.Patch(color=gray, label=f"whole batch ({int(whole.batch_total)})"),
+                   matplotlib.patches.Patch(color=mb[0], label="micro-batch 1"),
+                   matplotlib.patches.Patch(color=mb[1], label="micro-batch 2")]
+        ax.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.5, -0.1), ncol=3, frameon=False, fontsize=9)
+        ax.set_title(f"Large batch: attention is the big job (tA {whole.tA_us:,.0f} µs, tF {whole.tF_us:,.0f} µs per layer)",
+                     loc="left", color=INK, fontsize=12)
+        ax.text(0.0, -0.2, f"Splitting halves attention ({half.tA_us:,.0f} µs per micro-batch), which now hides behind "
+                 f"the FFN ({half.tF_us:,.0f} µs).\nThe FFN also runs twice, but it was the smaller job.",
+                transform=ax.transAxes, va="top", fontsize=9.5, color=INK2)
+        _save_slide(fig, "overlap_timeline.png")
+
+
 def main():
-    for fn in (fig_mn, fig_c2, fig_c3, fig_c5, fig_c5_throughput, fig_c7, fig_c8, fig_v2, fig_c9,
+    for fn in (fig_mn, fig_context, fig_link, fig_microbatch, fig_microbatch_throughput, fig_eight_gpu, fig_dense,
+               fig_validation, fig_gain_end,
                fig_slide_scorecard, fig_slide_prompt, fig_slide_link, fig_slide_capacity, fig_slide_required_table,
                fig_story_1_batch, fig_story_2_tpot, fig_story_3_ttft, fig_story_4_throughput,
-               fig_pair_tpot, fig_pair_ttft, fig_pair_throughput):
+               fig_pair_tpot, fig_pair_ttft, fig_pair_throughput, fig_memory, fig_overlap_timeline):
         try:
             fn()
         except FileNotFoundError as e:

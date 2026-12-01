@@ -113,8 +113,8 @@ class MemoryEstimator:
         zero3_ephemeral_peak_bytes: Optional[float] = None,
         afd_side: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """``afd_side`` (Project 1): "attention" or "ffn" keeps only what that GPU holds
-        (see docs/proposed_memory.md). Any other value leaves memory unchanged."""
+        """``afd_side`` (Project 1): "attention" or "ffn" keeps only what that GPU holds.
+        Any other value leaves memory unchanged."""
         tc = self.time_calc
         precision = tc.precision
         afd_split = afd_side in ("attention", "ffn")
@@ -230,7 +230,7 @@ class MemoryEstimator:
                 # Embedding and output head live on the attention GPU.
                 embedding_static_bytes = 0.0
                 lm_head_static_bytes = 0.0
-            # Dense layers (C8): the attention GPU keeps Q, K, V, O; the FFN GPU keeps the MLP.
+            # Dense layers: the attention GPU keeps Q, K, V, O; the FFN GPU keeps the MLP.
             # Same parameter split as the simulator's own count (_param_stats_per_rank).
             attention_params_dense = float(tc._attention_param_total_per_rank(tc.hidden_dim))
             side_params_dense = (
