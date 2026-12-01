@@ -573,10 +573,11 @@ def r_tables(out: Path = RESULTS / "r") -> str:
                 f"| {names[side]} | {r.output} | {r.step_first_ms:.1f} / {r.step_last_ms:.1f} / {r.step_avg_ms:.1f} "
                 f"| {r.decode_s:.2f} | {r.tok_per_s:.0f} | {r.tok_per_s_per_gpu:.0f} | {r.ttft_s:.2f} |")
     handoff = runs[runs.afd_side.isin(["no_overlap", "overlap"])].kv_handoff_exposed_s.max()
+    hidden = "all of it" if handoff < 5e-5 else f"all but {handoff * 1e3:.1f} ms of it"
     lines += ["", "TTFT = prefill + exposed KV handoff + the first decode step, as `run_perf.py` prints it (the "
               "simulator's prefill emits no token). AFD is three GPUs: a prefill GPU streams each layer's KV to "
-              f"the attention GPU while it computes the next layer; prefill hides all but {handoff * 1e3:.1f} ms "
-              "of it here. The single GPU prefills its own batch. tok/s per decode GPU leaves out the prefill GPU.",
+              f"the attention GPU while it computes the next layer; prefill hides {hidden} here. The single GPU "
+              "prefills its own batch. tok/s per decode GPU leaves out the prefill GPU.",
               "", "**R2: per-layer terms, O = 256 (µs per layer; h in ms per step).** The terms are the same "
               "in every side's run; shown from the `both` run.", "",
               "| Decode step | tA (qkv / attn / out_proj / ln1) | tF (router / experts / dispatch + combine / ln2) "

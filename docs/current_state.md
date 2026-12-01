@@ -184,16 +184,25 @@ the FFN time. C1's hand estimate of about 48 ms at B = 365 was low.
   effects: [moe_realism_switches.md](moe_realism_switches.md). Tests:
   `tests/test_afd_moe_switches.py`. With both on at B = 32: one GPU 39.2 ms per step, FFN side
   29.3 ms, attention side 9.9 ms, overlap 29.6 ms.
-- **TTFT is the simulator's everywhere (2026-11-30, decision 14 in proposed_studies.md).**
+- **TTFT is the simulator's everywhere (2026-11-30, decisions 14 and 16 in proposed_studies.md).**
   - **The convention:** `calc_total_inference_time` (inference_timing.py) prices TTFT as prefill +
-    decode step 0. Prefill emits no token; the O decode steps make the O tokens.
-  - **R1** (`afd_sweep.r1_row`) now uses prefill + step 0, checked against the TTFT that
-    `run_perf.py` prints. Before, it was prefill only: 2.52 s, against 2.67 s now.
-  - **C7** (`afd_compose.pool_ttft` / `unified_ttft`):
-    - Pools: prefill + mean KV wait over the prefill batch + one average step.
+    exposed KV handoff + decode step 0. Prefill emits no token; the O decode steps make the O
+    tokens.
+  - **AFD is three GPUs: prefill, attention, FFN (decision 16).** The prefill GPU streams each
+    layer's KV for the batch to the attention GPU as soon as that layer is done, over the AFD link
+    (`streamed_kv_handoff`). Only the part prefill does not hide is added, to TTFT and to the total.
+    It applies to `overlap` and `no_overlap`; `both` (one GPU) has no handoff. At the required
+    point (B = 32, 2K, 100 GB/s) one layer's KV is 128 MiB, 1.35 ms against 48.7 ms of prefill per
+    layer, so the handoff is fully hidden. It starts to show below about 2.8 GB/s.
+  - **R1** (`afd_sweep.r1_row`): prefill + exposed handoff + step 0, checked against the TTFT that
+    `run_perf.py` prints.
+  - **C7/C9** (`afd_compose.pool_ttft` / `unified_ttft`):
+    - Pools: prefill + exposed streamed handoff + one average step. Every request of a prefill
+      batch waits the same.
     - Unified: ⌈B / B_P⌉ · prefill + step 0.
-  - **Throughput and ms per token are unchanged.** Every other CSV column regenerated
-    identically.
+  - **C10:** `ttft_s` includes the handoff for the AFD pair; `kv_handoff_exposed_s` gives it.
+  - **Throughput is per decode GPU (decision 15).** The prefill GPU is not counted in tok/s per GPU;
+    C7/C9 count prefill GPUs for every design.
 
 ## Things to know when interpreting results
 
@@ -229,7 +238,8 @@ the FFN time. C1's hand estimate of about 48 ms at B = 365 was low.
 
 Everything in the plan is done on branch `straight_shot` (2026-11-29). The results and the story are
 in [summary.md](summary.md); the CSVs are under `results/`. On 2026-11-30 the TTFT definitions were
-unified (decision 14), and every study was regenerated.
+unified (decision 14), then AFD's TTFT gained the streamed KV handoff from a prefill GPU (decisions
+15 and 16, branch `kv_stream`), and every study was regenerated.
 
 ### Required by PROJECTS.md
 
@@ -288,6 +298,10 @@ On screen, look for these lines:
 - `[decode] sample step ...` gives the per-step time.
 - `[afd] step ...` (P4) gives tA, tF, tc and h at that step, split into parts (see above).
 - `[prefill] time` is the prefill time.
+- `[prefill] split` gives the prefill's embedding, per-layer and head times (decision 16).
+- `[afd] kv handoff` (only with `overlap` / `no_overlap`) gives the per-layer KV message and the
+  part of the streamed handoff that prefill does not hide (`exposed_s`), which TTFT and the total
+  include.
 - `[WARN] Peak memory` appears when a run goes over memory (prefill included).
 - `AFD attention GPU decode peak` / `AFD ffn GPU decode peak` (only with `afd_side: attention` or
   `ffn`) gives that side's decode memory.

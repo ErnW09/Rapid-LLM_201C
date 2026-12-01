@@ -607,6 +607,8 @@ def fig_slide_required_table():
                 for side, name in (("both", "Single GPU"), ("attention", "Attention GPU"), ("ffn", "FFN GPU"))]
     prefill = runs.prefill_s.iloc[0]
     over = runs.over_capacity_gib.max()
+    exposed = runs.kv_handoff_exposed_s.max()
+    hidden = "all of it" if exposed < 5e-5 else f"all but {exposed * 1e3:.1f} ms of it"
 
     with plt.rc_context(SLIDE_RC):
         fig = plt.figure(figsize=(14, 7.6))
@@ -624,8 +626,7 @@ def fig_slide_required_table():
                  "link 100 GB/s / 5 µs (stock simulator)", ha="left", va="top", color=INK, fontsize=14)
         fig.text(0.01, 0.015,
                  f"TPOT = decode time / output tokens. TTFT = prefill ({prefill:.2f} s) + exposed KV handoff + first decode "
-                 f"step; AFD's prefill GPU streams each layer's KV to the attention GPU, and prefill hides all but "
-                 f"{runs.kv_handoff_exposed_s.max() * 1e3:.1f} ms of it.\n"
+                 f"step; AFD's prefill GPU streams each layer's KV to the attention GPU, and prefill hides {hidden}.\n"
                  f"tok/s per decode GPU divides by 2 for AFD (the prefill GPU is not counted). Transfer adds 2 × 48 × tc ≈ "
                  f"{2 * 48 * lay.tc_us.iloc[0] / 1e3:.2f} ms per step.\n"
                  f"The FFN is mostly kernel-launch overhead (9 µs × 128 experts × 2 GEMMs = 2,304 µs per layer). "

@@ -40,7 +40,7 @@ know how a group of FFN GPUs per attention GPU (a "pyramid", or m:n in general) 
 
 ### 1. Required evaluation (stock simulator)
 
-| System | Step at O = 256 (first / last) | tok/s | tok/s per GPU |
+| System | Step at O = 256 (first / last) | tok/s | tok/s per decode GPU |
 |---|---|---|---|
 | One GPU | 152.4 / 152.9 ms | 210 | 210 |
 | AFD, no overlap | 153.0 / 153.5 ms | 209 | 104 |
@@ -50,8 +50,15 @@ know how a group of FFN GPUs per attention GPU (a "pyramid", or m:n in general) 
   FFN GPU.
 - **Transfer:** tc = 6.3 µs per layer against tF = 2,970 µs, so it barely matters at B = 32.
 - **TTFT:** 2.67 s on one GPU and with AFD without overlap, 2.66 s with overlap. It is prefill
-  (2.52 s, one GPU in every mode) plus the first decode step, as `run_perf.py` prints it. The
-  simulator's prefill emits no token; the O decode steps make the O output tokens.
+  (2.52 s) + the exposed KV handoff + the first decode step, as `run_perf.py` prints it. AFD is
+  three GPUs (prefill, attention, FFN): the prefill GPU streams each layer's KV to the attention GPU
+  while it computes the next layer. One layer's KV for the batch (128 MiB) takes 1.35 ms at
+  100 GB/s against 48.7 ms of prefill per layer, so prefill hides the whole handoff; it starts to
+  show below about 2.8 GB/s. The simulator's prefill emits no token; the O decode steps make the O
+  output tokens.
+- **tok/s per decode GPU** leaves out the prefill GPU (decision 15): it works for 2.5 s, then idles
+  through 18–37 s of decode, while the one-GPU baseline isn't charged for its own prefill either.
+  The 8-GPU studies (C7, C9) count prefill GPUs for every design.
 - **Prefill memory:** the one-GPU prefill peak (81.42 GiB) is over the card. 18.55 GiB of it is
   logits for every prompt token, which real engines don't keep.
 - Full tables R1–R3: `python afd_sweep.py r_tables`.
@@ -158,25 +165,28 @@ Values are system tok/s per GPU:
 - **Prefill is the bottleneck.** The named disaggregated setups starve their decode pools (2 prefill
   GPUs make 61 requests/s at 1K, while 6 decode GPUs could take 711). The best split puts 5–7 of the
   8 GPUs on prefill.
-- **The link changes nothing in throughput.** It only adds the KV handoff to TTFT. The handoff is
-  96 MiB per request at 1K and 3 GiB at 32K. A prefill batch's requests send their KV over one link,
-  one after another, so the mean wait at 25 GB/s is 99 ms at 1K (48 prompts per prefill batch; the
-  last request waits 194 ms) and 129 ms at 32K (one prompt). At 400 GB/s it is 6–8 ms.
+- **The link changes nothing in throughput, and on the grid's links nothing in TTFT either.** The KV
+  is 96 MiB per request at 1K and 3 GiB at 32K. The prefill GPU streams it layer by layer while it
+  computes (decision 16): one layer's KV for a prefill batch takes 4.0 ms at 25 GB/s at 1K
+  (48 prompts) and 2.7 ms at 32K (one prompt), against about 33 ms and 131 ms of prefill per layer,
+  so the whole handoff hides behind prefill. Sent after prefill, request by request, it was a mean
+  wait of 99 ms (1K) and 129 ms (32K) at 25 GB/s.
 - **Unified wins on raw tok/s at short outputs; the pools win on TTFT, partly by construction.**
   - **TTFT**, mean, at 25 GB/s and 20 µs; O = 128 is within 6 ms of these:
 
     | S (O = 32) | 8 single (unified) | 2 prefill + 6 decode | 2 prefill + 3 AFD pairs, overlap / no overlap |
     |---|---|---|---|
-    | 1K | 7.92 s | 1.73 s | 1.76 / 1.81 s |
-    | 32K | 44.1 s | 6.46 s | 6.47 / 6.50 s |
+    | 1K | 7.92 s | 1.64 s | 1.66 / 1.71 s |
+    | 32K | 44.1 s | 6.33 s | 6.35 / 6.38 s |
 
   - **The unified number:** a static batch waits for its whole decode batch to be prefilled (5
     chunks of 48 at 1K) before its first decode step. 4 × TP2 waits 54–58 s at 1K.
-  - **The pool numbers:** one prefill batch, plus the KV wait, plus one decode step.
+  - **The pool numbers:** one prefill batch, plus the KV wait (0 here: the stream is hidden), plus
+    one decode step.
   - **The gap is partly batching policy, not only placement.** The pools admit requests
     continuously while unified batches are static, the same assumption as in their throughput
     formulas.
-  - **AFD's slower decode step** adds 23 ms (overlap) to 71 ms (no overlap) over 2 prefill + 6
+  - **AFD's slower decode step** adds 22 ms (overlap) to 71 ms (no overlap) over 2 prefill + 6
     decode at 1K.
 - **AFD helps only where decode matters** (1K, O = 128), and only with overlap.
 
@@ -203,7 +213,8 @@ against real engines at production scale, which we don't model.
   - That matches our finding that AFD is attention-bound and needs m:1 with overlap.
 - **StepFun's Step-3** scales attention instances with context ("2A2F" at 4K, "4A2F" at 8K) while
   the FFN side stays fixed, consistent with C2.
-- **DistServe** finds the KV handoff negligible on NVLink/InfiniBand, as C7 does for throughput.
+- **DistServe** finds the KV handoff negligible on NVLink/InfiniBand, as C7 does for throughput and,
+  with the layer-by-layer stream, for TTFT.
 
 ### 11. Where the gain ends as transfer time or prompt length grows (C9)
 
@@ -254,9 +265,14 @@ per-layer transfer tc = α + B·H·2 B / bw:
   1.15× over 4 prefill + 2 × TP2). That ends at α ≈ 1.7 ms (25 GB/s) or 1.9 ms (400 GB/s), or below
   about 3.1 GB/s. At every other grid point the system is prefill-bound and AFD never helps.
 - **TTFT:** disaggregation beats unified static batches by 4.7–7.0× on a free link. The KV handoff
-  only erases that below about 0.4 GB/s at 1K or 0.085 GB/s at 32K, or at latencies of 50 ms or
-  more per transfer. No realistic link ends it; the unified side's static batching is what it
+  only erases that below about 0.6 GB/s at 1K or 0.073 GB/s at 32K, or at latencies of 50 ms or
+  more per message. No realistic link ends it; the unified side's static batching is what it
   is measured against.
+  - **Why 1K moved up (from 0.4 GB/s when the KV was sent after prefill):** streamed one layer at a
+    time, all 48 requests of a prefill batch finish together, so on a link too slow to keep up each
+    waits for the whole batch's KV. Sent request by request, the first requests left early and the
+    mean wait was about half the batch. At 32K (one prompt per prefill batch) streaming only helps.
+    Both ends are 40× below the slide's slowest link, where the stream is fully hidden.
 
 **The three named splits against the prompt length (8 GPUs, realism on, O = 128, 25 GB/s / 20 µs;
 `results/c9/system_prompt.csv`, S = 1K–32K).**
@@ -265,7 +281,7 @@ per-layer transfer tc = α + B·H·2 B / bw:
 |---|---|---|---|---|---|---|
 | Unified, tok/s per GPU | 1,776 | 906 | 410 | 167 | 60 | 18.6 |
 | P/D = 3 pools, tok/s per GPU | 977 | 421 | 165 | 57 | 17.9 | 5.1 |
-| Unified TTFT / P/D TTFT (s) | 7.9 / 1.7 | 9.2 / 2.0 | 11.7 / 2.5 | 16.8 / 3.5 | 26.9 / 5.5 | 44.1 / 6.5 |
+| Unified TTFT / P/D TTFT (s) | 7.9 / 1.6 | 9.2 / 1.9 | 11.7 / 2.4 | 16.8 / 3.4 | 26.9 / 5.4 | 44.1 / 6.3 |
 | Decode capacity, 3 pools ÷ P/D (overlap) | 1.27 | 1.39 | 1.52 | 1.52 | 1.34 | 1.16 |
 
 - **P/D and three pools deliver the same throughput at every S.** Both are limited by their 2 prefill
@@ -286,8 +302,8 @@ on the same 8 GPUs?
    7 at 32K; `results/c9/tpot.csv`). Perfect overlap cuts TPOT about 45% (34.0 against 61.4 ms at
    1K); without overlap the link adds 0.3–9%. Unified and P/D decode alike.
 3. `story_3_ttft.png`: modeled TTFT, excluding queueing, split into prefill, KV handoff and the first
-   decode step. Disaggregation cuts TTFT 4.4–7.0× against unified's static batches; the KV handoff
-   adds at most 0.13 s at 25 GB/s.
+   decode step. Disaggregation cuts TTFT 4.7–7.0× against unified's static batches; streamed layer
+   by layer, the KV handoff is fully hidden even at 25 GB/s.
 4. `story_4_throughput.png`: system tok/s on 8 GPUs and the speedup over unified, slow and fast link.
    P/D and three pools tie at 0.26–0.55× of unified, limited by their 2 prefill GPUs. The best split
    found beats unified only at 1K / 128 (1.27×, 5 prefill + AFD 2:1).
@@ -297,7 +313,7 @@ on the same 8 GPUs?
   ratio from 1K to 120K. It shows the benefit (up to 1.52×), why it does not reach throughput (the
   prefill line), and where it ends (S ≈ 93K).
 - `slide_splits_vs_link.png`: TTFT and the decode-capacity ratio against bandwidth, with where each gain
-  ends (0.4 GB/s for TTFT, 1.4 GB/s for AFD's decode gain) next to the slide's 25–400 GB/s range.
+  ends (0.6 GB/s for TTFT, 1.4 GB/s for AFD's decode gain) next to the slide's 25–400 GB/s range.
 - `slide_splits_scorecard.png`: throughput, TTFT, TPOT and decode batch for the three splits at 1K and 32K.
 - `slide_splits_vs_prompt.png`: throughput, TTFT and TPOT against S.
 
@@ -309,9 +325,11 @@ grid too), prompt (1K–32K), output (32, 128, 256) and eleven links (the slide'
 `results/figures/pair_tpot.png` (its link axis reaches 0.1 GB/s: with overlap the transfer stays
 hidden down to 0.25 GB/s at batch 32), `pair_ttft.png`, `pair_throughput.png`.
 - **TPOT** = mean of the first and last decode steps (R1's decode time / O).
-- **TTFT** = prefill on one GPU + the first decode step (R1's definition), with a static batch. A
-  batch above the largest prefill candidate is prefilled in chunks of the largest batch that fits.
-  `ttft_with_kv_handoff_s` adds a third prefill GPU whose KV crosses the AFD link request by request.
+- **TTFT** = prefill + the exposed KV handoff + the first decode step (R1's definition), with a
+  static batch. A batch above the largest prefill candidate is prefilled in chunks of the largest
+  batch that fits. For the AFD pair the prefill runs on a third GPU that streams each layer's KV over
+  the AFD link, chunk after chunk (`kv_handoff_exposed_s`); one GPU prefills its own batch.
+- **tok/s per GPU** counts decode GPUs: 2 for the pair (decision 15).
 - At the required point the CSV reproduces R1 (tests/test_afd_pair_sweep.py).
 
 Realism on, prompt 2K, output 128, 100 GB/s / 5 µs:
@@ -323,9 +341,12 @@ Realism on, prompt 2K, output 128, 100 GB/s / 5 µs:
 | TPOT, AFD overlap (ms) | 6.5 | 16.3 | 29.6 | 32.8 | 33.8 | 45.6 | 67.0 |
 | TTFT, all three (s) | 0.13–0.14 | 0.65 | 2.44–2.45 | 5.5 | 11.0 | 20.1 | 31.1 |
 
-- **TTFT is the same for all three designs** to within one decode step (≤ 36 ms): prefill dominates
-  and runs on one GPU in every design. It grows with batch (prefill chunks) and prompt. The KV
-  handoff adds 0.06 s at 100 GB/s and 0.26 s at 25 GB/s for batch 32 at 2K.
+- **TTFT is the same for all three designs** to within one decode step (≤ 36 ms) on links of
+  10 GB/s and up: prefill dominates, and the pair's prefill GPU streams the KV while it computes.
+  For batch 32 at 2K, one layer's KV takes 1.35 ms at 100 GB/s against 46 ms of prefill per layer,
+  so the handoff is hidden. It shows from 2.5 GB/s (+0.21 s) and dominates at 0.1 GB/s (+62 s).
+  Sent after prefill instead, it would add 0.06 s at 100 GB/s and 0.26 s at 25 GB/s. TTFT grows
+  with batch (prefill chunks) and prompt.
 - **TPOT: overlap is 25–43% below one GPU at the same batch; no overlap is 1–4% above it.** With
   overlap the step is the slower of attention and FFN: FFN-bound and flat (29.6 ms) from 1K to 8K at
   batch 32, attention-bound past that. The link moves only the no-overlap line (39.4–41.7 ms).
@@ -359,9 +380,10 @@ Realism on, prompt 2K, output 128, 100 GB/s / 5 µs:
 - **No queueing, and uniform routing** (with a Monte Carlo straggler bound for n > 1).
 - **C7 batching:** static batches on the unified GPUs, always-full decode pools (continuous
   admission) in the disaggregated setups.
-- **TTFT:** follows the simulator, as prefill + the first decode step (decision 14). Two things are
-  not modeled: the KV transfer is never streamed during prefill, and the decode pools never wait
-  for a step boundary.
+- **TTFT:** follows the simulator, as prefill + the exposed KV handoff + the first decode step
+  (decisions 14 and 16). The handoff is streamed layer by layer on a link taken to be idle during
+  prefill; contention with decode traffic is not modeled, and neither is the decode pools' wait for
+  a step boundary.
 - **The required run keeps stock behavior.** P7 (last-token prefill logits) and changing the
   committed YAML's batch are deferred.
 

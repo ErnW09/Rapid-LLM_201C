@@ -98,13 +98,15 @@ proposed_memory.md.
 
 **Table R1: time per token**
 
-| System | O | Step: first / last / avg (ms) | Total decode (s) | tok/s | tok/s per GPU | TTFT (s) |
+| System | O | Step: first / last / avg (ms) | Total decode (s) | tok/s | tok/s per decode GPU | TTFT (s) |
 |---|---|---|---|---|---|---|
 | Single GPU | 128, 256 | | | | | |
 | AFD, no overlap | 128, 256 | | | | | |
 | AFD, overlap | 128, 256 | | | | | |
 
-TTFT is prefill + the first decode step, as `run_perf.py` prints it (decision 14).
+TTFT is prefill + the exposed KV handoff + the first decode step, as `run_perf.py` prints it
+(decisions 14 and 16). AFD's prefill runs on a third GPU that streams the KV layer by layer; the
+single GPU prefills its own batch. tok/s per decode GPU leaves the prefill GPU out (decision 15).
 
 **Table R2: per-layer breakdown.** `tA`, `tF`, `tc` (latency part and data part) and `h`. Also how
 much of `tF` is kernel launches (9 µs × 128 experts × 2 GEMMs).
@@ -292,9 +294,10 @@ tok/s per GPU of the pair. The text below is kept for reference.
     Each GPU prefills its decode batch in chunks of B_P, then decodes it.
   - TTFT (decision 14) follows the simulator: prefill emits no token, so the first token comes out
     of the first decode step. It is counted from admission into a batch, with no queueing before it.
-    - Pools: T_prefill + mean KV wait + one average decode step. The KV handoff is L·S·2 KiB per
-      request: 96 MiB at 1K and 3 GiB at 32K, or 4 ms and 129 ms at 25 GB/s. A prefill batch's
-      B_P requests leave over one link in turn, so the mean wait is (B_P + 1) / 2 handoffs.
+    - Pools: T_prefill + KV wait + one average decode step. The KV is L·S·2 KiB per request:
+      96 MiB at 1K and 3 GiB at 32K. It is streamed layer by layer during prefill (decision 16),
+      so the wait is only the part prefill does not hide, the same for every request of a prefill
+      batch.
     - Unified: ⌈B / B_P⌉ · T_prefill + decode step 0. Every request waits for the whole static
       batch.
   - Assumptions to state: no queueing; the prefill GPUs hold the full model. The decode pools are
@@ -420,6 +423,28 @@ Suggested order:
       - **C7 pools:** prefill + mean KV wait over the prefill batch + one average step.
       - **C7 unified:** ⌈B / B_P⌉ · T_prefill + step 0.
     - ms per token stays decode time / O, step 0 included, since tok/s is built from it.
+    - TTFT now also includes the KV handoff from a prefill GPU (decision 16).
+15. **Throughput per GPU and the prefill GPU.** **Decided (2026-11-30): count decode GPUs only.**
+    - The tok/s columns measure decode. Neither AFD nor the baselines are charged for prefill time,
+      so charging AFD a whole prefill GPU would charge it for a GPU that idles through decode.
+    - R1 and C10 label it "tok/s per decode GPU". AFD 1:1 divides by 2.
+    - The prefill GPU's share is a system question. C7 and C9 count prefill GPUs for every design.
+16. **AFD is prefill + attention + FFN; the KV handoff is streamed.** **Decided (2026-11-30).**
+    - A prefill GPU runs prefill and sends each layer's KV for its whole batch to the attention GPU
+      as soon as that layer is done, while it computes the next layer. The link carries one message
+      per layer, α + B·S·(KV bytes per token per layer) / bw, one message at a time. Decode step 0
+      starts when prefill has ended and the last message has landed.
+    - **TTFT = T_prefill + exposed handoff + step 0.** The exposed handoff is the part prefill does
+      not hide. With identical layers (time τ, message K), the last message lands at
+      e + τ + (L − 1)·max(τ, K) + K, and the prefill ends at e + L·τ + h. While K ≤ τ, only the last
+      message can show, and the prefill output head hides it.
+    - Same link parameters as the attention↔FFN link, which is taken to be idle during prefill.
+    - Used everywhere a prefill GPU hands KV to a decode GPU: the simulator (`overlap` and
+      `no_overlap`, in TTFT and the total), R1, C10, and C7/C9's pools (replacing the per-request
+      wait of (B_P + 1)/2 handoffs). One GPU, and C7's unified GPUs, prefill their own batches and
+      have no handoff.
+    - Code: `inference_timing.streamed_kv_handoff` and `kv_handoff_exposed`, and
+      `afd_compose.kv_handoff_exposed` for prefill chunks. Tests: `tests/test_afd_kv_handoff.py`.
 
 ## Files this plan adds or touches
 
